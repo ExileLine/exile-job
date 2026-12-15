@@ -1,0 +1,28 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-15 17:04:31
+# @Author  : yangyuexiong
+# @File    : common.py
+
+
+from pydantic import BaseModel, Field
+
+
+class CommonPydanticCreate(BaseModel):
+    remark: str | None = Field(default=None, description="备注", examples=[""])
+    creator: str | None = Field(default=None, description="创建人(不需要传,从鉴权获取)", examples=["admin"])
+    creator_id: int | None = Field(default=None, description="创建人ID(不需要传,从鉴权获取)", examples=[1])
+
+    def dict(self, **kwargs):
+        """导出显式设置的字段，保持现有字典接口的序列化选项。"""
+        return super().model_dump(exclude_unset=True, **kwargs)
+
+
+class CommonPydanticUpdate(BaseModel):
+    id: int | None = Field(default=None, description="需要编辑的数据ID", examples=[1])
+    remark: str | None = Field(default=None, description="备注", examples=[""])
+    modifier: str | None = Field(default=None, description="更新人(不需要传,从鉴权获取)", examples=["admin"])
+    modifier_id: int | None = Field(default=None, description="更新人ID(不需要传,从鉴权获取)", examples=[1])
+
+    def dict(self, **kwargs):
+        """导出显式设置的字段，保持现有字典接口的序列化选项。"""
+        return super().model_dump(exclude_unset=True, exclude_defaults=True, exclude_none=True, **kwargs)

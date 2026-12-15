@@ -1,0 +1,181 @@
+:root {
+  color-scheme: light;
+  --ej-font-family: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --ej-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --ej-font-size-xs: 12px;
+  --ej-font-size-sm: 13px;
+  --ej-font-size-md: 14px;
+  --ej-font-size-lg: 16px;
+  --ej-font-size-page-title: 22px;
+
+  --ej-line-height-tight: 1.3;
+  --ej-line-height-body: 1.65;
+
+  --ej-space-1: 4px;
+  --ej-space-2: 8px;
+  --ej-space-3: 12px;
+  --ej-space-4: 16px;
+  --ej-space-5: 20px;
+  --ej-space-6: 24px;
+  --ej-space-8: 32px;
+
+  --ej-radius-sm: 6px;
+  --ej-radius-md: 10px;
+  --ej-radius-lg: 14px;
+  --ej-radius-card: 16px;
+  --ej-radius-xl: 20px;
+  --ej-radius-pill: 999px;
+
+  --ej-border-width: 1px;
+  --ej-focus-width: 2px;
+
+  --ej-nav-width: 214px;
+  --ej-nav-collapsed-width: 62px;
+  --ej-header-height: 52px;
+  --ej-content-max-width: 1360px;
+  --ej-detail-width: 720px;
+  --ej-mobile-nav-width: 272px;
+
+  /* Y-Point Aether · Daylight Paper */
+  --ej-color-brand: #2f5bff;
+  --ej-color-brand-hover: #2148db;
+  --ej-color-brand-soft: rgba(47, 91, 255, 0.08);
+  --ej-color-on-brand: #ffffff;
+
+  --ej-color-cta-bg: #111318;
+  --ej-color-cta-text: #ffffff;
+  --ej-color-cta-hover: #272b34;
+
+  --ej-color-rail: #f5f6f8;
+  --ej-color-page: #ffffff;
+  --ej-color-surface: #ffffff;
+  --ej-color-surface-subtle: #f4f6f9;
+  --ej-color-surface-muted: #eef1f5;
+  --ej-color-drawer-bg: #ffffff;
+  --ej-color-segmented-track: #f1f3f7;
+  --ej-color-segmented-selected: #ffffff;
+
+  --ej-color-text: #111318;
+  --ej-color-text-secondary: #4b5565;
+  --ej-color-text-muted: #7a8496;
+
+  --ej-color-border: rgba(15, 23, 42, 0.085);
+  --ej-color-border-subtle: rgba(15, 23, 42, 0.05);
+  --ej-color-border-strong: rgba(15, 23, 42, 0.16);
+  --ej-color-focus: #2f5bff;
+
+  --ej-color-table-header-bg: #f8f9fb;
+  --ej-color-table-header-text: #647082;
+  --ej-color-table-row-hover: #f8fafc;
+
+  --ej-color-code-bg: #f6f8fb;
+  --ej-color-code-header: #eef1f6;
+
+  --ej-color-info: #2f5bff;
+  --ej-color-success: #10b981;
+  --ej-color-success-bg: rgba(16, 185, 129, 0.1);
+  --ej-color-success-text: #047857;
+  --ej-color-warning: #f59e0b;
+  --ej-color-warning-bg: rgba(245, 158, 11, 0.12);
+  --ej-color-warning-text: #b45309;
+  --ej-color-error: #ef4444;
+  --ej-color-error-text: #b91c1c;
+  --ej-color-error-soft: rgba(239, 68, 68, 0.1);
+  --ej-color-cyan: #06b6d4;
+  --ej-color-cyan-bg: rgba(6, 182, 212, 0.1);
+
+  /* Terminal console tokens */
+  --ej-terminal-bg: #101216;
+  --ej-terminal-header: #181a20;
+  --ej-terminal-border: rgba(255, 255, 255, 0.08);
+  --ej-terminal-text: #e6edf3;
+  --ej-terminal-muted: #8b949e;
+  --ej-terminal-stderr: #f87171;
+  --ej-terminal-system: #6e94ff;
+
+  --ej-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --ej-shadow-toggle: 0 1px 4px rgba(15, 23, 42, 0.08);
+  --ej-shadow-md: 0 6px 20px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --ej-shadow-focus: 0 0 0 3px rgba(47, 91, 255, 0.14);
+
+  --ej-dot-grid: rgba(15, 23, 42, 0.065);
+  --ej-stage-glow-1: rgba(79, 123, 255, 0.09);
+  --ej-stage-glow-2: rgba(34, 184, 207, 0.07);
+
+  --ej-scrollbar-track: transparent;
+  --ej-scrollbar-thumb: rgba(15, 23, 42, 0.14);
+  --ej-scrollbar-thumb-hover: rgba(15, 23, 42, 0.26);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  /* Y-Point Aether · Obsidian Neutral */
+  --ej-color-brand: #6e94ff;
+  --ej-color-brand-hover: #8aa9ff;
+  --ej-color-brand-soft: rgba(110, 148, 255, 0.13);
+  --ej-color-on-brand: #ffffff;
+
+  --ej-color-cta-bg: #f4f5f7;
+  --ej-color-cta-text: #111318;
+  --ej-color-cta-hover: #ffffff;
+
+  --ej-color-rail: #0e0f12;
+  --ej-color-page: #151619;
+  --ej-color-surface: #1d1f24;
+  --ej-color-surface-subtle: #22252b;
+  --ej-color-surface-muted: #262930;
+  --ej-color-drawer-bg: #181a1f;
+  --ej-color-segmented-track: #1d1f24;
+  --ej-color-segmented-selected: #2b2f38;
+
+  --ej-color-text: #f4f5f7;
+  --ej-color-text-secondary: #b4bbc6;
+  --ej-color-text-muted: #7c8492;
+
+  --ej-color-border: rgba(255, 255, 255, 0.075);
+  --ej-color-border-subtle: rgba(255, 255, 255, 0.045);
+  --ej-color-border-strong: rgba(255, 255, 255, 0.15);
+  --ej-color-focus: #6e94ff;
+
+  --ej-color-table-header-bg: rgba(255, 255, 255, 0.025);
+  --ej-color-table-header-text: #8b93a2;
+  --ej-color-table-row-hover: rgba(255, 255, 255, 0.03);
+
+  --ej-color-code-bg: #101216;
+  --ej-color-code-header: #181a20;
+
+  --ej-color-info: #6e94ff;
+  --ej-color-success: #10b981;
+  --ej-color-success-bg: rgba(16, 185, 129, 0.14);
+  --ej-color-success-text: #34d399;
+  --ej-color-warning: #f59e0b;
+  --ej-color-warning-bg: rgba(245, 158, 11, 0.15);
+  --ej-color-warning-text: #fbbf24;
+  --ej-color-error: #ef4444;
+  --ej-color-error-text: #f87171;
+  --ej-color-error-soft: rgba(248, 113, 113, 0.14);
+  --ej-color-cyan: #22d3ee;
+  --ej-color-cyan-bg: rgba(34, 211, 238, 0.12);
+
+  --ej-terminal-bg: #0c0d10;
+  --ej-terminal-header: #14161b;
+  --ej-terminal-border: rgba(255, 255, 255, 0.07);
+  --ej-terminal-text: #e6edf3;
+  --ej-terminal-muted: #7c8492;
+  --ej-terminal-stderr: #f87171;
+  --ej-terminal-system: #8aa9ff;
+
+  --ej-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --ej-shadow-toggle: 0 2px 6px rgba(0, 0, 0, 0.35);
+  --ej-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --ej-shadow-focus: 0 0 0 3px rgba(110, 148, 255, 0.2);
+
+  --ej-dot-grid: rgba(255, 255, 255, 0.055);
+  --ej-stage-glow-1: rgba(110, 148, 255, 0.12);
+  --ej-stage-glow-2: rgba(34, 211, 238, 0.08);
+
+  --ej-scrollbar-track: transparent;
+  --ej-scrollbar-thumb: rgba(180, 187, 198, 0.18);
+  --ej-scrollbar-thumb-hover: rgba(180, 187, 198, 0.34);
+}

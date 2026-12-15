@@ -1,0 +1,291 @@
+.job-editor-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ej-space-4);
+  min-width: 0;
+}
+
+.job-editor-back-row {
+  display: flex;
+  align-items: center;
+  margin-bottom: -10px;
+}
+
+.job-editor-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  margin-left: -8px;
+  border: none;
+  border-radius: var(--ej-radius-sm);
+  background: transparent;
+  color: var(--ej-color-text-muted);
+  font-size: var(--ej-font-size-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.job-editor-back-btn:hover {
+  color: var(--ej-color-brand);
+  background-color: var(--ej-color-brand-soft);
+}
+
+.job-editor-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 310px;
+  gap: var(--ej-space-5);
+  align-items: start;
+}
+
+.job-editor-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ej-space-4);
+  min-width: 0;
+}
+
+.job-editor-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ej-space-3);
+  padding: 20px 22px;
+  border-radius: var(--ej-radius-card);
+  border: var(--ej-border-width) solid var(--ej-color-border);
+  background-color: var(--ej-color-surface);
+}
+
+.job-editor-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: var(--ej-border-width) solid var(--ej-color-border-subtle);
+}
+
+.job-editor-section-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ej-color-text);
+}
+
+.job-editor-section-sub {
+  font-size: 12px;
+  color: var(--ej-color-text-muted);
+}
+
+.job-editor-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 14px;
+}
+
+.job-editor-key-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.job-editor-interval-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0 12px;
+}
+
+.job-editor-config-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--ej-radius-md);
+  border: var(--ej-border-width) solid var(--ej-color-border);
+  background-color: var(--ej-color-surface-subtle);
+}
+
+.job-editor-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.job-editor-preset-chip {
+  padding: 4px 10px;
+  border-radius: var(--ej-radius-pill);
+  border: var(--ej-border-width) solid var(--ej-color-border);
+  background-color: var(--ej-color-surface);
+  color: var(--ej-color-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.job-editor-preset-chip:hover,
+.job-editor-preset-chip.is-active {
+  border-color: var(--ej-color-brand);
+  color: var(--ej-color-brand);
+  background-color: var(--ej-color-brand-soft);
+}
+
+.job-editor-executor-picker {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.job-editor-executor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: var(--ej-radius-md);
+  border: var(--ej-border-width) solid var(--ej-color-border);
+  background-color: var(--ej-color-surface-subtle);
+  color: var(--ej-color-text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.job-editor-executor-card:hover {
+  border-color: var(--ej-color-border-strong);
+}
+
+.job-editor-executor-card.is-selected {
+  border-color: var(--ej-color-brand);
+  background-color: var(--ej-color-brand-soft);
+}
+
+.job-editor-executor-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ej-color-text);
+}
+
+.job-editor-executor-desc {
+  font-size: 12px;
+  color: var(--ej-color-text-muted);
+  line-height: 1.45;
+}
+
+.job-editor-preview-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--ej-radius-md);
+  border: var(--ej-border-width) solid var(--ej-color-border-subtle);
+  background-color: var(--ej-color-surface);
+}
+
+.job-editor-preview-list {
+  margin: 0;
+  padding-left: 18px;
+  font-family: var(--ej-font-mono);
+  font-size: 12.5px;
+  color: var(--ej-color-text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.job-editor-summary {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+  border-radius: var(--ej-radius-card);
+  border: var(--ej-border-width) solid var(--ej-color-border);
+  background-color: var(--ej-color-surface);
+}
+
+.job-editor-summary-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ej-color-text);
+  padding-bottom: 10px;
+  border-bottom: var(--ej-border-width) solid var(--ej-color-border-subtle);
+}
+
+.job-editor-kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--ej-color-text-secondary);
+}
+
+.job-editor-summary-target {
+  padding: 8px 10px;
+  border-radius: var(--ej-radius-sm);
+  background-color: var(--ej-color-code-bg);
+  border: var(--ej-border-width) solid var(--ej-color-border-subtle);
+  font-family: var(--ej-font-mono);
+  font-size: 12px;
+  color: var(--ej-color-text);
+  word-break: break-all;
+}
+
+.job-editor-summary-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.job-editor-mobile-bar {
+  display: none;
+}
+
+.job-editor-full-width {
+  width: 100%;
+}
+
+@media (max-width: 1024px) {
+  .job-editor-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .job-editor-summary {
+    position: static;
+  }
+
+  .job-editor-summary-actions {
+    display: none;
+  }
+
+  .job-editor-mobile-bar {
+    position: sticky;
+    bottom: 0;
+    z-index: 20;
+    margin-top: var(--ej-space-4);
+    padding: 12px 14px;
+    border-radius: var(--ej-radius-lg);
+    border: var(--ej-border-width) solid var(--ej-color-border);
+    background-color: var(--ej-color-surface);
+    box-shadow: var(--ej-shadow-md);
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 767px) {
+  .job-editor-grid-2,
+  .job-editor-interval-grid,
+  .job-editor-executor-picker {
+    grid-template-columns: 1fr;
+  }
+}
