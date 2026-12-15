@@ -100,3 +100,6 @@ tempCodeRunnerFile.py
 .DS_Store
 ._*
 Thumbs.db
+
+# Release / offline deployment bundles
+release/

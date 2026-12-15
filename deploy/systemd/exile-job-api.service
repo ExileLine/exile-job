@@ -1,0 +1,45 @@
+# exile-job 后端服务（systemd 托管）
+# 安装路径：/etc/systemd/system/exile-job-api.service
+#
+# 部署模式说明：
+# 1) 默认单 Worker 一体化部署（推荐首次上线）：
+#    - 本服务使用 --workers 1
+#    - .env.production 中设置 SCHEDULER_ENABLED=True（API 与调度器同进程运行）
+# 2) 后续升级多 Worker 独立调度部署：
+#    - 将下方 --workers 1 调整为 --workers 2（或 4）
+#    - .env.production 中设置 SCHEDULER_ENABLED=False 且 REDIS_ENABLED=True
+#    - 额外启用 exile-job-scheduler.service
+
+[Unit]
+Description=exile-job FastAPI Backend & Scheduler Service
+After=network-online.target mysql.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 请根据实际运行业务脚本的 Linux 账号调整（如 root / ops / www-data）
+User=root
+Group=root
+WorkingDirectory=/opt/exile-job
+Environment="FAST_API_ENV=production"
+Environment="PYTHONUNBUFFERED=1"
+Environment="TZ=Asia/Shanghai"
+ExecStart=/opt/exile-job/.venv/bin/uvicorn app.main:app \
+    --host 127.0.0.1 \
+    --port 7701 \
+    --workers 1 \
+    --proxy-headers \
+    --forwarded-allow-ips=127.0.0.1 \
+    --no-access-log
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+LimitNOFILE=65535
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=exile-job-api
+
+[Install]
+WantedBy=multi-user.target

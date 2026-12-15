@@ -1,0 +1,33 @@
+# exile-job 独立调度器进程（多 Worker 部署时启用）
+# 安装路径：/etc/systemd/system/exile-job-scheduler.service
+#
+# 注意：
+# - 仅当 exile-job-api.service 开启多 Worker 且 .env.production 中 SCHEDULER_ENABLED=False 时启用本服务；
+# - 建议同时开启 REDIS_ENABLED=True，确保 API 手动触发/取消实时通过 Redis Pub/Sub 唤醒调度器。
+
+[Unit]
+Description=exile-job Standalone Scheduler Worker
+After=network-online.target mysql.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/exile-job
+Environment="FAST_API_ENV=production"
+Environment="PYTHONUNBUFFERED=1"
+Environment="TZ=Asia/Shanghai"
+ExecStart=/opt/exile-job/.venv/bin/python -m app.scheduler_worker
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+LimitNOFILE=65535
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=exile-job-scheduler
+
+[Install]
+WantedBy=multi-user.target

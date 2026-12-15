@@ -1,0 +1,495 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-16 02:15:00
+# @Author  : yangyuexiong
+# @File    : build_offline_bundle.py
+
+"""构建 Ubuntu 18.04 (x86_64, glibc 2.27) 按日期分目录的内网离线部署包与增量依赖包。"""
+
+from __future__ import annotations
+
+import argparse
+import email
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import urllib.error
+import urllib.request
+import zipfile
+from datetime import date
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+DEPLOY_DIR = ROOT_DIR / "deploy"
+RELEASE_DIR = ROOT_DIR / "release"
+RUNTIME_DIR = RELEASE_DIR / "runtime"
+LOCK_FILE = ROOT_DIR / "uv.lock"
+PYPROJECT_FILE = ROOT_DIR / "pyproject.toml"
+REQUIREMENTS_OUT = DEPLOY_DIR / "requirements-prod.txt"
+
+# Astral 预编译独立 CPython 3.12.13（基于 glibc 2.17 构建，直接兼容 Ubuntu 18.04 glibc 2.27）
+STANDALONE_PYTHON_FILENAME = "python-3.12.13-linux-x86_64-glibc217.tar.gz"
+STANDALONE_PYTHON_URL = (
+    "https://releases.astral.sh/github/python-build-standalone/releases/download/20260510/"
+    "cpython-3.12.13%2B20260510-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+)
+
+# Astral 静态链接 Linux x86_64 uv 二进制包（musl 静态编译，零 glibc 依赖，兼容 Ubuntu 18.04）
+UV_VERSION = "0.11.16"
+STANDALONE_UV_FILENAME = f"uv-{UV_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+STANDALONE_UV_URLS = [
+    (
+        f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-x86_64-unknown-linux-musl.tar.gz",
+        f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-x86_64-unknown-linux-musl.tar.gz.sha256",
+    ),
+    (
+        "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-musl.tar.gz",
+        "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-musl.tar.gz.sha256",
+    ),
+]
+
+# 排除仅开发期工具、Windows 专用包以及仅提供 manylinux_2_28 (glibc>=2.28) 的 PostgreSQL 驱动 asyncpg
+EXCLUDED_PACKAGES = {
+    "exile-job",
+    "pytest",
+    "ruff",
+    "pluggy",
+    "iniconfig",
+    "packaging",
+    "pygments",
+    "asyncpg",
+    "win32-setctime",
+}
+
+# Ubuntu 18.04 (glibc 2.27) 可直接运行的 wheel 平台标签白名单
+UBUNTU18_OK_TAGS = (
+    "manylinux1_x86_64",
+    "manylinux2010_x86_64",
+    "manylinux2014_x86_64",
+    "manylinux_2_5_x86_64",
+    "manylinux_2_12_x86_64",
+    "manylinux_2_17_x86_64",
+    "manylinux_2_24_x86_64",
+    "manylinux_2_27_x86_64",
+)
+
+APP_ARCHIVE_ITEMS = [
+    "app",
+    "migrations",
+    "scripts",
+    "examples",
+    "deploy",
+    "web/dist",
+    "alembic.ini",
+    "local_run.py",
+    "pyproject.toml",
+    "uv.lock",
+    ".env.example",
+    ".env.production",
+    ".env.staging",
+    ".env.development",
+    "README.md",
+    "DEPLOY_UBUNTU18_OFFLINE.md",
+    "LICENSE",
+]
+
+APP_ARCHIVE_EXCLUDES = [
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+    ".DS_Store",
+    "._*",
+    "*.db",
+    "*.db-shm",
+    "*.db-wal",
+]
+
+
+def normalize_pkg_name(name: str) -> str:
+    """按 PEP 503 规范化包名，便于依赖核对与版本对比。"""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def read_project_version() -> str:
+    """读取 pyproject.toml 中的项目版本号。"""
+    with PYPROJECT_FILE.open("rb") as f:
+        data = tomllib.load(f)
+    return str(data.get("project", {}).get("version", "0.1.0"))
+
+
+def select_ubuntu18_wheel(pkg: dict) -> dict:
+    """从 uv.lock 的包条目中挑选适配 Ubuntu 18.04 x86_64 + CPython 3.12 的 wheel。"""
+    name = pkg["name"]
+    version = pkg["version"]
+    candidates: list[tuple[int, dict]] = []
+
+    for wheel in pkg.get("wheels", []):
+        filename = wheel["url"].rsplit("/", 1)[-1]
+        if not filename.endswith(".whl"):
+            continue
+        parts = filename[:-4].split("-")
+        if len(parts) < 5:
+            continue
+        py_tag, abi_tag, plat_tag = parts[-3], parts[-2], parts[-1]
+
+        py_ok = (
+            "py3" in py_tag
+            or "cp312" in py_tag
+            or (abi_tag == "abi3" and any(tag in py_tag for tag in ("cp37", "cp38", "cp39", "cp310", "cp311", "cp312")))
+        )
+        if not py_ok:
+            continue
+
+        if plat_tag == "any":
+            candidates.append((0, wheel))
+            continue
+
+        if "x86_64" not in plat_tag or "linux" not in plat_tag or "musllinux" in plat_tag:
+            continue
+
+        if any(tag in plat_tag for tag in UBUNTU18_OK_TAGS):
+            priority = 1 if "cp312" in py_tag else 2
+            candidates.append((priority, wheel))
+
+    if not candidates:
+        raise RuntimeError(f"包 {name}=={version} 缺少兼容 Ubuntu 18.04 (glibc<=2.27, x86_64, cp312) 的预编译 wheel")
+
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
+def sha256_file(path: Path) -> str:
+    """计算文件 SHA-256 十六进制摘要。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def download_file(url: str, dest: Path, expected_sha256: str | None = None) -> None:
+    """下载文件并在提供摘要时强制校验 SHA-256。"""
+    if dest.exists() and expected_sha256 and sha256_file(dest) == expected_sha256:
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "exile-job-offline-packager/1.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp, dest.open("wb") as out:
+        shutil.copyfileobj(resp, out)
+    if expected_sha256:
+        actual = sha256_file(dest)
+        if actual != expected_sha256:
+            dest.unlink(missing_ok=True)
+            raise RuntimeError(f"文件校验失败 {dest.name}: 期望 {expected_sha256}，实际 {actual}")
+
+
+def _is_marker_applicable_linux_py312(marker: str) -> bool:
+    """判断 PEP 508 环境标记在 Linux x86_64 + Python 3.12.13 下是否生效。"""
+    try:
+        from packaging.markers import Marker
+
+        env = {
+            "os_name": "posix",
+            "sys_platform": "linux",
+            "platform_machine": "x86_64",
+            "platform_python_implementation": "CPython",
+            "platform_system": "Linux",
+            "python_version": "3.12",
+            "python_full_version": "3.12.13",
+            "implementation_name": "cpython",
+            "implementation_version": "3.12.13",
+            "extra": "",
+        }
+        return Marker(marker).evaluate(env)
+    except Exception:
+        marker_low = marker.lower()
+        if any(tok in marker_low for tok in ("extra ==", "extra==", "win32", "darwin", "nt")):
+            return False
+        if "sys_platform ==" in marker_low and "linux" not in marker_low:
+            return False
+        ver_lt = re.search(r"python(?:_full)?_version\s*<\s*['\"](\d+)\.(\d+)", marker_low)
+        if ver_lt and (int(ver_lt.group(1)), int(ver_lt.group(2))) <= (3, 12):
+            return False
+        return True
+
+
+def verify_wheelhouse_closure(wheel_dir: Path, included_names: set[str]) -> None:
+    """校验所有已下载 wheel 的必需 Linux 依赖均已完整闭环，无遗漏传递依赖。"""
+    missing: list[str] = []
+    for whl in sorted(wheel_dir.glob("*.whl")):
+        with zipfile.ZipFile(whl) as zf:
+            meta_files = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+            if not meta_files:
+                continue
+            raw = zf.read(meta_files[0]).decode("utf-8", errors="replace")
+        msg = email.message_from_string(raw)
+        for req in msg.get_all("Requires-Dist") or []:
+            if ";" in req:
+                spec, marker = req.split(";", 1)
+                if not _is_marker_applicable_linux_py312(marker):
+                    continue
+            else:
+                spec = req
+            match = re.match(r"^\s*([A-Za-z0-9_.-]+)", spec)
+            if not match:
+                continue
+            dep_norm = normalize_pkg_name(match.group(1))
+            if dep_norm not in included_names:
+                missing.append(f"{whl.name} -> {req.strip()}")
+    if missing:
+        raise RuntimeError("离线 wheelhouse 存在未闭环的必需依赖:\n" + "\n".join(missing))
+
+
+def parse_requirements_map(text: str) -> dict[str, str]:
+    """解析 requirements-prod.txt 中的包名与精确版本号映射。"""
+    result: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "==" not in stripped:
+            continue
+        name, ver = stripped.split("==", 1)
+        result[normalize_pkg_name(name)] = ver.strip()
+    return result
+
+
+def load_previous_requirements(since_path: Path) -> dict[str, str]:
+    """从上一次发布目录（或其离线库压缩包）中读取历史依赖清单，用于计算增量包。"""
+    req_file = since_path / "requirements-prod.txt" if since_path.is_dir() else since_path
+    if req_file.is_file() and req_file.suffix == ".txt":
+        return parse_requirements_map(req_file.read_text(encoding="utf-8"))
+
+    if since_path.is_dir():
+        wheels_tar = since_path / "exile-job-wheels-ubuntu18-x86_64-cp312.tar.gz"
+        if wheels_tar.is_file():
+            with tarfile.open(wheels_tar, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if member.name.endswith("requirements-prod.txt"):
+                        extracted = tf.extractfile(member)
+                        if extracted is not None:
+                            return parse_requirements_map(extracted.read().decode("utf-8"))
+
+    raise FileNotFoundError(f"未在 {since_path} 中找到 requirements-prod.txt，无法计算增量依赖包")
+
+
+def run_tar_gz(archive_path: Path, base_dir: Path, items: list[str], extra_excludes: list[str] | None = None) -> None:
+    """调用系统 tar 并禁用 macOS AppleDouble 扩展属性，避免 Linux 解压出现 ._* 杂项文件。"""
+    env = os.environ.copy()
+    env["COPYFILE_DISABLE"] = "1"
+    cmd = ["tar", "--no-xattrs", "-czf", str(archive_path)]
+    for pattern in extra_excludes or []:
+        cmd.extend(["--exclude", pattern])
+    cmd.extend(["-C", str(base_dir), *items])
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        fallback_cmd = ["tar", "-czf", str(archive_path)]
+        for pattern in extra_excludes or []:
+            fallback_cmd.extend(["--exclude", pattern])
+        fallback_cmd.extend(["-C", str(base_dir), *items])
+        subprocess.run(fallback_cmd, env=env, check=True)
+
+
+def write_dir_checksums(target_dir: Path) -> list[str]:
+    """为目录中所有 .tar.gz 产物生成 SHA256SUMS.txt 校验清单。"""
+    archives = sorted(target_dir.glob("*.tar.gz"))
+    lines = [f"{sha256_file(path)}  {path.name}" for path in archives]
+    (target_dir / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return lines
+
+
+def fetch_text(url: str) -> str:
+    """下载轻量文本文件（如上游 .sha256 摘要）。"""
+    req = urllib.request.Request(url, headers={"User-Agent": "exile-job-offline-packager/1.0"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read().decode("utf-8").strip()
+
+
+def ensure_runtime_bundles() -> None:
+    """确保 release/runtime/ 中具备独立的 Python 3.12.13 与静态链接 uv 离线包。"""
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+
+    py_archive = RUNTIME_DIR / STANDALONE_PYTHON_FILENAME
+    if not py_archive.exists() or py_archive.stat().st_size < 10_000_000:
+        print(f"[runtime] 正在下载公共独立 Python 3.12.13 运行时 -> {py_archive.relative_to(ROOT_DIR)} ...")
+        download_file(STANDALONE_PYTHON_URL, py_archive)
+    else:
+        print(f"[runtime] 复用公共独立 Python 3.12.13 运行时: {py_archive.relative_to(ROOT_DIR)}")
+    print(f"          大小: {py_archive.stat().st_size / 1024 / 1024:.2f} MB")
+
+    uv_archive = RUNTIME_DIR / STANDALONE_UV_FILENAME
+    if not uv_archive.exists() or uv_archive.stat().st_size < 5_000_000:
+        last_err: Exception | None = None
+        for tar_url, sha_url in STANDALONE_UV_URLS:
+            try:
+                sha_text = fetch_text(sha_url)
+                expected_sha = sha_text.split()[0]
+                print(f"[runtime] 正在下载静态链接 uv 离线包 -> {uv_archive.relative_to(ROOT_DIR)} ...")
+                download_file(tar_url, uv_archive, expected_sha256=expected_sha)
+                last_err = None
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    last_err = exc
+                    continue
+                raise
+        if last_err is not None:
+            raise RuntimeError(f"下载 uv 离线包失败: {last_err}") from last_err
+    else:
+        print(f"[runtime] 复用静态链接 uv 离线包: {uv_archive.relative_to(ROOT_DIR)}")
+    print(f"          大小: {uv_archive.stat().st_size / 1024 / 1024:.2f} MB")
+
+    lines = write_dir_checksums(RUNTIME_DIR)
+    print(f"[runtime] 已更新校验清单: {(RUNTIME_DIR / 'SHA256SUMS.txt').relative_to(ROOT_DIR)}")
+    for line in lines:
+        print(f"          {line}")
+
+
+def parse_args() -> argparse.Namespace:
+    """解析离线打包命令行参数。"""
+    parser = argparse.ArgumentParser(description="构建 exile-job Ubuntu 18.04 (x86_64) 按日期分目录的离线部署包")
+    parser.add_argument("--tag", default="", help="本次发布目录名（默认 YYYYMMDD_v<version>，如 20261216_v0.1.0）")
+    parser.add_argument("--app-only", action="store_true", help="仅打包干净工程代码与前端 dist（纯代码迭代时 1 秒完成）")
+    parser.add_argument("--runtime-only", action="store_true", help="仅下载/更新 release/runtime/ 中的 Python 3.12 与 uv 离线包")
+    parser.add_argument("--skip-python", action="store_true", help="跳过下载/更新 release/runtime/ 公共基础运行时")
+    parser.add_argument("--since", default="", help="对比指定历史发布目录（如 release/20261216_v0.1.0），额外生成增量依赖包")
+    return parser.parse_args()
+
+
+def main() -> None:
+    """按日期目录输出工程包、离线库包（含可选增量包）及公共 Python 3.12 + uv 运行时。"""
+    args = parse_args()
+    if args.runtime_only:
+        ensure_runtime_bundles()
+        return
+
+    web_dist = ROOT_DIR / "web" / "dist" / "index.html"
+    if not web_dist.exists():
+        raise RuntimeError("未找到 web/dist/index.html，请先执行 npm --prefix web run build")
+
+    version = read_project_version()
+    tag = args.tag.strip() or f"{date.today():%Y%m%d}_v{version}"
+    out_dir = RELEASE_DIR / tag
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f">>> 本次发布目录: {out_dir.relative_to(ROOT_DIR)}")
+
+    # 1. 下载并打包离线 wheel（非 --app-only 模式）
+    if not args.app_only:
+        with LOCK_FILE.open("rb") as f:
+            lock = tomllib.load(f)
+
+        selected: list[tuple[str, str, dict]] = []
+        for pkg in lock.get("package", []):
+            name = pkg["name"]
+            if name in EXCLUDED_PACKAGES:
+                continue
+            wheel = select_ubuntu18_wheel(pkg)
+            selected.append((name, pkg["version"], wheel))
+
+        selected.sort(key=lambda item: item[0].lower())
+
+        req_lines = [
+            "# exile-job 生产环境离线依赖清单（Ubuntu 18.04 x86_64 / glibc 2.27 / CPython 3.12）",
+            "# 由 deploy/build_offline_bundle.py 基于 uv.lock 自动生成（已排除 asyncpg 与 Windows/开发依赖）",
+            "",
+            *[f"{name}=={ver}" for name, ver, _ in selected],
+            "",
+        ]
+        req_text = "\n".join(req_lines)
+        REQUIREMENTS_OUT.write_text(req_text, encoding="utf-8")
+        (out_dir / "requirements-prod.txt").write_text(req_text, encoding="utf-8")
+        print(f"[1/4] 已生成生产依赖清单（共 {len(selected)} 个）")
+
+        prev_reqs: dict[str, str] | None = None
+        if args.since:
+            since_path = Path(args.since)
+            if not since_path.is_absolute():
+                since_path = ROOT_DIR / since_path
+            prev_reqs = load_previous_requirements(since_path)
+            print(f"      已加载历史依赖基线: {since_path}（{len(prev_reqs)} 个包）")
+
+        wheels_archive = out_dir / "exile-job-wheels-ubuntu18-x86_64-cp312.tar.gz"
+        with tempfile.TemporaryDirectory(prefix="exile-job-wheels-") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            bundle_root = tmp_dir / "exile-job-wheels"
+            wheels_dir = bundle_root / "wheels"
+            wheels_dir.mkdir(parents=True, exist_ok=True)
+
+            wheel_sums: list[str] = []
+            included_names: set[str] = set()
+            downloaded_map: dict[str, tuple[str, str, Path, str]] = {}
+
+            for idx, (name, ver, wheel) in enumerate(selected, start=1):
+                url = wheel["url"]
+                filename = url.rsplit("/", 1)[-1]
+                expected_hash = wheel.get("hash", "")
+                expected_sha256 = expected_hash.split(":", 1)[1] if expected_hash.startswith("sha256:") else None
+                dest = wheels_dir / filename
+                download_file(url, dest, expected_sha256=expected_sha256)
+                actual_sha = sha256_file(dest)
+                wheel_sums.append(f"{actual_sha}  wheels/{filename}")
+                norm_name = normalize_pkg_name(name)
+                included_names.add(norm_name)
+                downloaded_map[norm_name] = (name, ver, dest, actual_sha)
+                print(f"  - [{idx:02d}/{len(selected):02d}] {name}=={ver} -> {filename}")
+
+            verify_wheelhouse_closure(wheels_dir, included_names)
+            shutil.copy2(REQUIREMENTS_OUT, bundle_root / "requirements-prod.txt")
+            (bundle_root / "WHEEL_SHA256SUMS.txt").write_text("\n".join(wheel_sums) + "\n", encoding="utf-8")
+            run_tar_gz(wheels_archive, tmp_dir, ["exile-job-wheels"])
+            print(f"[2/4] 已打包全量离线库包: {wheels_archive.relative_to(ROOT_DIR)} ({wheels_archive.stat().st_size / 1024 / 1024:.2f} MB)")
+
+            if prev_reqs is not None:
+                delta_entries = [
+                    downloaded_map[norm]
+                    for norm in sorted(downloaded_map)
+                    if prev_reqs.get(norm) != downloaded_map[norm][1]
+                ]
+                if delta_entries:
+                    delta_root = tmp_dir / "exile-job-wheels-delta"
+                    delta_wheels_dir = delta_root / "wheels"
+                    delta_wheels_dir.mkdir(parents=True, exist_ok=True)
+                    delta_req_lines = [
+                        f"# 相对 {args.since} 新增或升级的生产依赖（共 {len(delta_entries)} 个）",
+                        "",
+                    ]
+                    delta_sums: list[str] = []
+                    for name, ver, src_whl, sha in delta_entries:
+                        shutil.copy2(src_whl, delta_wheels_dir / src_whl.name)
+                        delta_req_lines.append(f"{name}=={ver}")
+                        delta_sums.append(f"{sha}  wheels/{src_whl.name}")
+                    (delta_root / "requirements-delta.txt").write_text("\n".join(delta_req_lines) + "\n", encoding="utf-8")
+                    (delta_root / "WHEEL_DELTA_SHA256SUMS.txt").write_text("\n".join(delta_sums) + "\n", encoding="utf-8")
+                    delta_archive = out_dir / "exile-job-wheels-delta-ubuntu18-x86_64-cp312.tar.gz"
+                    run_tar_gz(delta_archive, tmp_dir, ["exile-job-wheels-delta"])
+                    print(
+                        f"      已打包增量依赖包: {delta_archive.relative_to(ROOT_DIR)} "
+                        f"（新增/变更 {len(delta_entries)} 个包，{delta_archive.stat().st_size / 1024 / 1024:.2f} MB）"
+                    )
+                else:
+                    print("      依赖与基线完全一致，无新增或升级包，无需生成增量依赖包")
+
+        # 2. 公共基础运行时存放在 release/runtime/（独立 Python 3.12 + 静态链接 uv）
+        if not args.skip_python:
+            ensure_runtime_bundles()
+
+    # 3. 打包干净工程压缩包（源码 + 预构建 web/dist + deploy 配置 + 部署文档）
+    app_archive = out_dir / f"exile-job-app-v{version}.tar.gz"
+    run_tar_gz(app_archive, ROOT_DIR, APP_ARCHIVE_ITEMS, extra_excludes=APP_ARCHIVE_EXCLUDES)
+    print(f"[4/4] 已打包工程压缩包: {app_archive.relative_to(ROOT_DIR)} ({app_archive.stat().st_size / 1024 / 1024:.2f} MB)")
+
+    # 4. 生成当次发布目录的 SHA256SUMS.txt
+    sums_lines = write_dir_checksums(out_dir)
+    print(f">>> 已更新校验清单: {(out_dir / 'SHA256SUMS.txt').relative_to(ROOT_DIR)}")
+    for line in sums_lines:
+        print(f"    {line}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(f"[ERROR] 打包失败: {exc}", file=sys.stderr)
+        sys.exit(1)
