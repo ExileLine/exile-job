@@ -22,8 +22,8 @@ exile-job/
 ├── migrations/         # Alembic 数据库迁移（ej_* 表前缀，兼容 MySQL 与 SQLite）
 ├── scripts/            # 运维与开发脚本（init_admin.py / dev.sh）
 ├── examples/           # 本地命令执行器示例脚本（demo_metric_job.py）
-├── deploy/             # Ubuntu 18.04 离线打包脚本、生产依赖清单、Nginx 与 systemd 配置
-├── DEPLOY_UBUNTU18_OFFLINE.md  # Ubuntu 18.04 内网首次部署与增量升级保姆级手册
+├── deploy/             # CentOS 7.9 离线打包脚本、生产依赖清单、Nginx 与 systemd 配置
+├── DEPLOY_CENTOS7_OFFLINE.md   # CentOS 7.9 内网首次部署与增量升级保姆级手册
 ├── tests/              # pytest 自动化测试套件
 └── web/                # React + Vite + Ant Design 5 前端工程
 ```
@@ -75,9 +75,9 @@ npm --prefix web run build
 npm --prefix web run verify:core
 ```
 
-## Ubuntu 18.04 内网离线打包与部署
+## CentOS 7.9 内网离线打包与部署
 
-完整离线交付、首次 7 步部署及增量升级步骤请查看 [DEPLOY_UBUNTU18_OFFLINE.md](DEPLOY_UBUNTU18_OFFLINE.md)。
+完整离线交付、首次 7 步部署及增量升级步骤请查看 [DEPLOY_CENTOS7_OFFLINE.md](DEPLOY_CENTOS7_OFFLINE.md)。
 
 ```bash
 # 0) 每次改动过前端页面时，先重新构建前端静态产物 web/dist

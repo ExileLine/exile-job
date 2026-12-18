@@ -7,7 +7,7 @@
 
 [Unit]
 Description=exile-job Standalone Scheduler Worker
-After=network-online.target mysql.service redis-server.service
+After=network-online.target mysqld.service mariadb.service redis.service
 Wants=network-online.target
 
 [Service]

@@ -3,7 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : build_offline_bundle.py
 
-"""构建 Ubuntu 18.04 (x86_64, glibc 2.27) 按日期分目录的内网离线部署包与增量依赖包。"""
+"""构建 CentOS 7.9 (x86_64, glibc 2.17 / manylinux2014) 按日期分目录的内网离线部署包与增量依赖包。"""
 
 from __future__ import annotations
 
@@ -32,14 +32,14 @@ LOCK_FILE = ROOT_DIR / "uv.lock"
 PYPROJECT_FILE = ROOT_DIR / "pyproject.toml"
 REQUIREMENTS_OUT = DEPLOY_DIR / "requirements-prod.txt"
 
-# Astral 预编译独立 CPython 3.12.13（基于 glibc 2.17 构建，直接兼容 Ubuntu 18.04 glibc 2.27）
+# Astral 预编译独立 CPython 3.12.13（基于 glibc 2.17 构建，直接兼容 CentOS 7.9 glibc 2.17）
 STANDALONE_PYTHON_FILENAME = "python-3.12.13-linux-x86_64-glibc217.tar.gz"
 STANDALONE_PYTHON_URL = (
     "https://releases.astral.sh/github/python-build-standalone/releases/download/20260510/"
     "cpython-3.12.13%2B20260510-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
 )
 
-# Astral 静态链接 Linux x86_64 uv 二进制包（musl 静态编译，零 glibc 依赖，兼容 Ubuntu 18.04）
+# Astral 静态链接 Linux x86_64 uv 二进制包（musl 静态编译，零 glibc 依赖，兼容 CentOS 7.9）
 UV_VERSION = "0.11.16"
 STANDALONE_UV_FILENAME = f"uv-{UV_VERSION}-x86_64-unknown-linux-musl.tar.gz"
 STANDALONE_UV_URLS = [
@@ -66,17 +66,24 @@ EXCLUDED_PACKAGES = {
     "win32-setctime",
 }
 
-# Ubuntu 18.04 (glibc 2.27) 可直接运行的 wheel 平台标签白名单
-UBUNTU18_OK_TAGS = (
+# CentOS 7.9 (glibc 2.17 / manylinux2014) 可直接运行的 wheel 平台标签白名单
+CENTOS7_OK_TAGS = (
     "manylinux1_x86_64",
     "manylinux2010_x86_64",
     "manylinux2014_x86_64",
     "manylinux_2_5_x86_64",
     "manylinux_2_12_x86_64",
     "manylinux_2_17_x86_64",
-    "manylinux_2_24_x86_64",
-    "manylinux_2_27_x86_64",
 )
+
+# CentOS 7.9 原生 glibc 2.17 + GCC 4.8.5 (libstdc++.so.6) ABI 符号版本上限
+MAX_CENTOS7_GLIBC = (2, 17)
+MAX_CENTOS7_GLIBCXX = (3, 4, 19)
+MAX_CENTOS7_CXXABI = (1, 3, 7)
+
+# 国内网络环境下 files.pythonhosted.org 连接重置时的自动镜像回退（仍强制校验 uv.lock SHA-256）
+PYPI_FILES_PREFIX = "https://files.pythonhosted.org/packages/"
+PYPI_MIRROR_FILES_PREFIX = "https://pypi.tuna.tsinghua.edu.cn/packages/"
 
 APP_ARCHIVE_ITEMS = [
     "app",
@@ -94,7 +101,7 @@ APP_ARCHIVE_ITEMS = [
     ".env.staging",
     ".env.development",
     "README.md",
-    "DEPLOY_UBUNTU18_OFFLINE.md",
+    "DEPLOY_CENTOS7_OFFLINE.md",
     "LICENSE",
 ]
 
@@ -122,8 +129,8 @@ def read_project_version() -> str:
     return str(data.get("project", {}).get("version", "0.1.0"))
 
 
-def select_ubuntu18_wheel(pkg: dict) -> dict:
-    """从 uv.lock 的包条目中挑选适配 Ubuntu 18.04 x86_64 + CPython 3.12 的 wheel。"""
+def select_centos7_wheel(pkg: dict) -> dict:
+    """从 uv.lock 的包条目中挑选适配 CentOS 7.9 (glibc<=2.17 / manylinux2014) x86_64 + CPython 3.12 的 wheel。"""
     name = pkg["name"]
     version = pkg["version"]
     candidates: list[tuple[int, dict]] = []
@@ -152,12 +159,12 @@ def select_ubuntu18_wheel(pkg: dict) -> dict:
         if "x86_64" not in plat_tag or "linux" not in plat_tag or "musllinux" in plat_tag:
             continue
 
-        if any(tag in plat_tag for tag in UBUNTU18_OK_TAGS):
+        if any(tag in plat_tag for tag in CENTOS7_OK_TAGS):
             priority = 1 if "cp312" in py_tag else 2
             candidates.append((priority, wheel))
 
     if not candidates:
-        raise RuntimeError(f"包 {name}=={version} 缺少兼容 Ubuntu 18.04 (glibc<=2.27, x86_64, cp312) 的预编译 wheel")
+        raise RuntimeError(f"包 {name}=={version} 缺少兼容 CentOS 7.9 (glibc<=2.17 / manylinux2014, x86_64, cp312) 的预编译 wheel")
 
     candidates.sort(key=lambda item: item[0])
     return candidates[0][1]
@@ -173,27 +180,35 @@ def sha256_file(path: Path) -> str:
 
 
 def download_file(url: str, dest: Path, expected_sha256: str | None = None, *, retries: int = 3) -> None:
-    """下载文件并在提供摘要时强制校验 SHA-256（支持超时重试）。"""
+    """下载文件并在提供摘要时强制校验 SHA-256（支持超时重试与清华 PyPI 镜像回退）。"""
     if dest.exists() and expected_sha256 and sha256_file(dest) == expected_sha256:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
+
+    urls = [url]
+    if url.startswith(PYPI_FILES_PREFIX):
+        urls.append(PYPI_MIRROR_FILES_PREFIX + url[len(PYPI_FILES_PREFIX) :])
+
     last_err: Exception | None = None
-    for attempt in range(1, retries + 1):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "exile-job-offline-packager/1.0"})
-            with urllib.request.urlopen(req, timeout=45) as resp, dest.open("wb") as out:
-                shutil.copyfileobj(resp, out)
-            if expected_sha256:
-                actual = sha256_file(dest)
-                if actual != expected_sha256:
-                    dest.unlink(missing_ok=True)
-                    raise RuntimeError(f"文件校验失败 {dest.name}: 期望 {expected_sha256}，实际 {actual}")
-            return
-        except Exception as exc:
-            last_err = exc
-            dest.unlink(missing_ok=True)
-            if attempt < retries:
-                print(f"    [retry {attempt}/{retries}] 下载 {dest.name} 失败 ({exc})，重试中...", flush=True)
+    for candidate_url in urls:
+        for attempt in range(1, retries + 1):
+            try:
+                req = urllib.request.Request(candidate_url, headers={"User-Agent": "exile-job-offline-packager/1.0"})
+                with urllib.request.urlopen(req, timeout=45) as resp, dest.open("wb") as out:
+                    shutil.copyfileobj(resp, out)
+                if expected_sha256:
+                    actual = sha256_file(dest)
+                    if actual != expected_sha256:
+                        dest.unlink(missing_ok=True)
+                        raise RuntimeError(f"文件校验失败 {dest.name}: 期望 {expected_sha256}，实际 {actual}")
+                return
+            except Exception as exc:
+                last_err = exc
+                dest.unlink(missing_ok=True)
+                if attempt < retries:
+                    print(f"    [retry {attempt}/{retries}] 下载 {dest.name} 失败 ({exc})，重试中...", flush=True)
+        if candidate_url != urls[-1]:
+            print(f"    [mirror] 切换至国内镜像重试下载 {dest.name} ...", flush=True)
     raise RuntimeError(f"下载 {dest.name} 失败: {last_err}") from last_err
 
 
@@ -300,6 +315,35 @@ def verify_wheelhouse_closure(wheel_dir: Path, included_names: set[str]) -> None
         raise RuntimeError("离线 wheelhouse 存在未闭环的必需依赖:\n" + "\n".join(missing))
 
 
+def _parse_abi_version(symbol: str) -> tuple[int, ...]:
+    """解析 ELF 版本符号中的版本号元组（如 GLIBC_2.17 -> (2, 17)）。"""
+    return tuple(int(part) for part in symbol.split("_", 1)[1].split("."))
+
+
+def verify_wheels_centos7_abi(wheel_dir: Path) -> None:
+    """扫描全部 wheel 内嵌 .so，确保 GLIBC/GLIBCXX/CXXABI 符号严格兼容 CentOS 7.9 (glibc 2.17 / GCC 4.8.5)。"""
+    violations: list[str] = []
+    checks = (
+        (rb"GLIBC_[0-9]+(?:\.[0-9]+)+", MAX_CENTOS7_GLIBC),
+        (rb"GLIBCXX_[0-9]+(?:\.[0-9]+)+", MAX_CENTOS7_GLIBCXX),
+        (rb"CXXABI_[0-9]+(?:\.[0-9]+)+", MAX_CENTOS7_CXXABI),
+    )
+    for whl in sorted(wheel_dir.glob("*.whl")):
+        with zipfile.ZipFile(whl) as zf:
+            for member in zf.namelist():
+                if not (member.endswith(".so") or ".so." in member):
+                    continue
+                raw = zf.read(member)
+                for pattern, max_ver in checks:
+                    for match in sorted(set(re.findall(pattern, raw))):
+                        sym = match.decode("ascii")
+                        if _parse_abi_version(sym) > max_ver:
+                            limit_str = ".".join(str(p) for p in max_ver)
+                            violations.append(f"{whl.name} ({member}) 需要 {sym}，超出 CentOS 7.9 上限 {limit_str}")
+    if violations:
+        raise RuntimeError("检测到不兼容 CentOS 7.9 (glibc 2.17 / GCC 4.8.5) 的二进制依赖:\n" + "\n".join(violations))
+
+
 def parse_requirements_map(text: str) -> dict[str, str]:
     """解析 requirements-prod.txt 中的包名与精确版本号映射。"""
     result: dict[str, str] = {}
@@ -319,8 +363,7 @@ def load_previous_requirements(since_path: Path) -> dict[str, str]:
         return parse_requirements_map(req_file.read_text(encoding="utf-8"))
 
     if since_path.is_dir():
-        wheels_tar = since_path / "exile-job-wheels-ubuntu18-x86_64-cp312.tar.gz"
-        if wheels_tar.is_file():
+        for wheels_tar in sorted(since_path.glob("exile-job-wheels-*-x86_64-cp312.tar.gz"), reverse=True):
             with tarfile.open(wheels_tar, "r:gz") as tf:
                 for member in tf.getmembers():
                     if member.name.endswith("requirements-prod.txt"):
@@ -405,7 +448,7 @@ def ensure_runtime_bundles() -> None:
 
 def parse_args() -> argparse.Namespace:
     """解析离线打包命令行参数。"""
-    parser = argparse.ArgumentParser(description="构建 exile-job Ubuntu 18.04 (x86_64) 按日期分目录的离线部署包")
+    parser = argparse.ArgumentParser(description="构建 exile-job CentOS 7.9 (x86_64 / glibc 2.17) 按日期分目录的离线部署包")
     parser.add_argument("--tag", default="", help="本次发布目录名（默认 ej_YYYYMMDD_v<version>，如 ej_20261218_v0.1.0）")
     parser.add_argument("--app-only", action="store_true", help="仅打包干净工程代码与前端 dist（纯代码迭代时 1 秒完成）")
     parser.add_argument("--runtime-only", action="store_true", help="仅下载/更新 release/runtime/ 中的 Python 3.12 与 uv 离线包")
@@ -441,13 +484,13 @@ def main() -> None:
             name = pkg["name"]
             if name in EXCLUDED_PACKAGES:
                 continue
-            wheel = select_ubuntu18_wheel(pkg)
+            wheel = select_centos7_wheel(pkg)
             selected.append((name, pkg["version"], wheel))
 
         selected.sort(key=lambda item: item[0].lower())
 
         req_lines = [
-            "# exile-job 生产环境离线依赖清单（Ubuntu 18.04 x86_64 / glibc 2.27 / CPython 3.12）",
+            "# exile-job 生产环境离线依赖清单（CentOS 7.9 x86_64 / glibc 2.17 / manylinux2014 / CPython 3.12）",
             "# 由 deploy/build_offline_bundle.py 基于 uv.lock 自动生成（已排除 asyncpg 与 Windows/开发依赖）",
             "",
             *[f"{name}=={ver}" for name, ver, _ in selected],
@@ -466,7 +509,7 @@ def main() -> None:
             prev_reqs = load_previous_requirements(since_path)
             print(f"      已加载历史依赖基线: {since_path}（{len(prev_reqs)} 个包）")
 
-        wheels_archive = out_dir / "exile-job-wheels-ubuntu18-x86_64-cp312.tar.gz"
+        wheels_archive = out_dir / "exile-job-wheels-centos7-x86_64-cp312.tar.gz"
         with tempfile.TemporaryDirectory(prefix="exile-job-wheels-") as tmp_str:
             tmp_dir = Path(tmp_str)
             bundle_root = tmp_dir / "exile-job-wheels"
@@ -478,7 +521,7 @@ def main() -> None:
             downloaded_map: dict[str, tuple[str, str, Path, str]] = {}
 
             candidate_archives = sorted(
-                RELEASE_DIR.glob("*/exile-job-wheels-ubuntu18-x86_64-cp312.tar.gz"),
+                RELEASE_DIR.glob("*/exile-job-wheels-*-x86_64-cp312.tar.gz"),
                 reverse=True,
             )
             wheel_cache = load_local_wheel_cache(candidate_archives)
@@ -501,6 +544,7 @@ def main() -> None:
                 print(f"  - [{idx:02d}/{len(selected):02d}] {name}=={ver} -> {filename}{src_tag}", flush=True)
 
             verify_wheelhouse_closure(wheels_dir, included_names)
+            verify_wheels_centos7_abi(wheels_dir)
             shutil.copy2(REQUIREMENTS_OUT, bundle_root / "requirements-prod.txt")
             (bundle_root / "WHEEL_SHA256SUMS.txt").write_text("\n".join(wheel_sums) + "\n", encoding="utf-8")
             run_tar_gz(wheels_archive, tmp_dir, ["exile-job-wheels"])
@@ -527,7 +571,7 @@ def main() -> None:
                         delta_sums.append(f"{sha}  wheels/{src_whl.name}")
                     (delta_root / "requirements-delta.txt").write_text("\n".join(delta_req_lines) + "\n", encoding="utf-8")
                     (delta_root / "WHEEL_DELTA_SHA256SUMS.txt").write_text("\n".join(delta_sums) + "\n", encoding="utf-8")
-                    delta_archive = out_dir / "exile-job-wheels-delta-ubuntu18-x86_64-cp312.tar.gz"
+                    delta_archive = out_dir / "exile-job-wheels-delta-centos7-x86_64-cp312.tar.gz"
                     run_tar_gz(delta_archive, tmp_dir, ["exile-job-wheels-delta"])
                     print(
                         f"      已打包增量依赖包: {delta_archive.relative_to(ROOT_DIR)} "
