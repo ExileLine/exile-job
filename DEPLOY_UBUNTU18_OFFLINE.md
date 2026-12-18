@@ -1,200 +1,190 @@
-# exile-job 内网离线部署手册（Ubuntu 18.04 x86_64）
+# exile-job 首次上线保姆级部署手册（Ubuntu 18.04 离线内网）
 
-本文档适用于 **Ubuntu 18.04 LTS（x86_64 / `glibc 2.27`）** 无外网环境的首次上线与后续离线升级。
-
----
-
-## 1. 离线交付材料清单（按日期分目录管理）
-
-在本地执行打包脚本后，`release/` 目录下按 **`runtime/` 公共运行时 + `YYYYMMDD_v<版本>/` 发布目录** 组织（已加入 `.gitignore`，不入库），便于后续纯代码增量发版、依赖增量更新与版本回滚：
-
-```text
-release/
-├── runtime/                                            # 公共基础运行时（仅首次部署拷一次，后续复用）
-│   ├── python-3.12.13-linux-x86_64-glibc217.tar.gz     # 32.50 MB（免编译 CPython 3.12，glibc 2.17+）
-│   ├── uv-0.11.16-x86_64-unknown-linux-musl.tar.gz     # 静态链接 uv + uvx（musl 零 glibc 依赖）
-│   └── SHA256SUMS.txt
-└── 20261216_v0.1.0/                                    # 每次发版独立一个日期+版本目录
-    ├── exile-job-app-v0.1.0.tar.gz                     # 0.61 MB（后端源码 + 预构建前端 web/dist + deploy 配置）
-    ├── exile-job-wheels-ubuntu18-x86_64-cp312.tar.gz   # 28.15 MB（47 个 Ubuntu 18.04 离线依赖包）
-    ├── requirements-prod.txt                           # 当次依赖基线（供下次 --since 对比生成增量库包）
-    └── SHA256SUMS.txt
-```
-
-首次部署时，将 `release/runtime/` 和 `release/20261216_v0.1.0/` 拷贝至内网服务器（如 `/tmp/exile-job-release/`）；若内网服务器已安装 Python 3.12 与 `uv`，可按需跳过 `runtime/` 中对应文件。
-
-工程内同步保存的部署模板位于 `deploy/` 目录：
-- Nginx 配置：`deploy/nginx/exile-job.conf`
-- systemd 托管配置：`deploy/systemd/exile-job-api.service`、`deploy/systemd/exile-job-scheduler.service`
-- 锁定生产依赖清单：`deploy/requirements-prod.txt`
-- 离线打包脚本：`deploy/build_offline_bundle.py`（支持 `--app-only` 与 `--since` 增量依赖包）
-
-### 拷贝后先校验文件完整性
-
-```bash
-# 校验公共 Python 运行时（如拷贝了 runtime/）
-(cd /tmp/exile-job-release/runtime && sha256sum -c SHA256SUMS.txt)
-
-# 校验本次发布包
-(cd /tmp/exile-job-release/20261216_v0.1.0 && sha256sum -c SHA256SUMS.txt)
-```
-
-确认全部输出 `OK` 后再继续执行以下步骤。
+> 这份文档专为**首次内网离线部署**编写：不用懂复杂原理，按顺序照着 **7 步** 复制命令执行就能把平台跑起来。
+>
+> **和 `zwy-task` 同机部署提示**：请**先按本文装好 `exile-job`**。过程中会把公用的 Python 3.12（`/opt/exile-job/python312`）和 `uv`（`/usr/local/bin/uv`）一次性装好，后面装 `zwy-task` 时直接复用这套即可，不用重复装第二遍。
 
 ---
 
-## 2. 内网服务器前置检查
+## 先花 30 秒看懂：服务器上会跑哪些东西？
+
+1. **Nginx（默认 80 端口，可改 8080）**：负责把前端网页展示给浏览器，顺便把 `/api/` 接口请求转发给本机的后端（前端已经提前打包进 `web/dist/`，服务器**不用装 Node.js**）。
+2. **`exile-job-api` 后台服务（只监听本机 `127.0.0.1:7701`）**：由 Ubuntu 自带的 `systemd` 托管，自带开机自启和挂了自动重启（**不用装 Supervisor**）。首次上线采用「单进程一体化模式」，API 接口和定时调度器在同一个进程里运行，最稳最省心。
+3. **MySQL + Redis**：服务器原本的数据库和缓存服务。
+4. **你打包出来的 `release/` 里，两个文件夹分别是干嘛的？**
+   - `release/runtime/`：**免安装的 Python 3.12.13 + 静态 `uv`**（Ubuntu 18.04 系统自带的 Python 3.6 太老了，用这个直接解压就能跑，不影响系统 Python）。
+   - `release/ej_20261218_v0.1.0/`：**本次工程代码 + 前端静态页 + 47 个离线 Python 依赖库**（以后换日期打包时，把命令里的 `ej_20261218_v0.1.0` 替换成实际目录名即可）。
+
+---
+
+## 打包命令速查（在有外网的开发机执行，已打包可跳过）
 
 ```bash
-# 1) 确认架构与 glibc 版本（Ubuntu 18.04 应为 x86_64 + ldd 2.27）
-uname -m
-ldd --version | head -n 1
+cd /Users/yangyuexiong/Desktop/exile-job
 
-# 2) 确认服务器时区为 Asia/Shanghai（定时任务 Cron 依赖准确时钟与时区）
-timedatectl
-# 若不是上海时区，执行：
-sudo timedatectl set-timezone Asia/Shanghai
+# 0) 每次改动过前端页面时，先重新构建前端静态产物 web/dist
+npm --prefix web run build
 
-# 3) 确认 MySQL、Redis、Nginx 服务正常
+# 1) 首次全量打包（生成 release/runtime/ 与 release/ej_YYYYMMDD_v0.1.0/）
+uv run python deploy/build_offline_bundle.py
+
+# 2) 跳过 runtime（服务器已装过 Python 3.12 + uv 时使用）
+uv run python deploy/build_offline_bundle.py --skip-python
+
+# 3) 后续纯代码更新（1 秒完成，只打干净代码与前端 dist 包）
+uv run python deploy/build_offline_bundle.py --app-only --tag ej_20261225_v0.1.1
+
+# 4) 后续新增/升级了第三方库时，对比历史目录生成增量库包
+uv run python deploy/build_offline_bundle.py --skip-python --since release/ej_20261218_v0.1.0 --tag ej_20261230_v0.2.0
+```
+
+---
+
+## 首次部署：按顺序做完这 7 步
+
+### 第 1 步：把打包文件传到内网服务器
+
+在服务器上先建一个临时存放目录 `/tmp/exile-job-release`：
+
+```bash
+mkdir -p /tmp/exile-job-release
+```
+
+用你平时传文件的方式（SFTP / FinalShell / Xftp / `scp` 等），把开发机 `exile-job/release/` 里的 **`runtime/`** 和 **`ej_20261218_v0.1.0/`** 这 2 个文件夹传进去。
+
+传完后在服务器上看一眼，确认文件都在：
+
+```bash
+ls -lh /tmp/exile-job-release/runtime /tmp/exile-job-release/ej_20261218_v0.1.0
+```
+
+**看到什么算成功**：
+- `runtime/` 下能看到 `python-3.12.13-linux-x86_64-glibc217.tar.gz` 和 `uv-0.11.16-x86_64-unknown-linux-musl.tar.gz`。
+- `ej_20261218_v0.1.0/` 下能看到 `exile-job-app-v0.1.0.tar.gz` 和 `exile-job-wheels-ubuntu18-x86_64-cp312.tar.gz`。
+
+---
+
+### 第 2 步：检查时区并在 MySQL 里建好空库
+
+**这一步在干嘛**：确保服务器时间是北京时间（定时任务 Cron 依赖它），并在 MySQL 里给 `exile-job` 建好存放任务和日志的数据库。
+
+#### 2.1 检查服务器时区与基础服务
+
+```bash
+# 1) 确认时区是 Asia/Shanghai（如果不是，执行下面注释那行改过来）
+timedatectl | grep "Time zone"
+# sudo timedatectl set-timezone Asia/Shanghai
+
+# 2) 确认 MySQL、Redis、Nginx 都在运行
 systemctl status mysql --no-pager || systemctl status mariadb --no-pager
 systemctl status redis-server --no-pager || true
 nginx -v
 ```
 
-### 创建生产 MySQL 数据库（必须使用 `utf8mb4`）
+#### 2.2 登录 MySQL 创建数据库和账号
 
-登录 MySQL 执行（请自行替换数据库名、用户名与强密码）：
+执行 `mysql -u root -p` 进入 MySQL 命令行，粘贴下面 4 条 SQL（**把密码替换成你自己的强密码并记住**）：
 
 ```sql
 CREATE DATABASE IF NOT EXISTS `exile_job`
   DEFAULT CHARACTER SET utf8mb4
   COLLATE utf8mb4_unicode_ci;
 
--- 建议创建最小权限专用账号（如已有账号可跳过）
-CREATE USER IF NOT EXISTS 'exile_job'@'127.0.0.1' IDENTIFIED BY '请替换为高强度密码';
+CREATE USER IF NOT EXISTS 'exile_job'@'127.0.0.1' IDENTIFIED BY '请替换为你的MySQL密码';
 GRANT ALL PRIVILEGES ON `exile_job`.* TO 'exile_job'@'127.0.0.1';
 FLUSH PRIVILEGES;
 ```
 
+（如果你打算直接用服务器现有的 MySQL 账号，只执行第一条 `CREATE DATABASE` 即可。）
+
 ---
 
-## 3. 解压工程与离线安装 Python 运行时 + 依赖库
+### 第 3 步：解压代码、装好公用 Python 3.12 + `uv`，并离线装完 47 个库
 
-以下默认部署目录为 **`/opt/exile-job`**（如需修改目录，请同步修改 Nginx 和 systemd 配置中的路径）。
-
-### 3.1 解压工程压缩包
+**这一步在干嘛**：把代码放到 `/opt/exile-job`，装好免编译的 Python 3.12 和 `uv`（后面 `zwy-task` 直接复用这一套），建好专属虚拟环境 `.venv` 并把 47 个离线依赖库一次性装完。
 
 ```bash
+# 1) 解压工程代码（内含后端源码 + 已编译的前端 web/dist + deploy 配置）
 sudo mkdir -p /opt/exile-job
-sudo tar -xzf /tmp/exile-job-release/20261216_v0.1.0/exile-job-app-v0.1.0.tar.gz -C /opt/exile-job
-cd /opt/exile-job
-ls -la
-```
+sudo tar -xzf /tmp/exile-job-release/ej_20261218_v0.1.0/exile-job-app-v0.1.0.tar.gz -C /opt/exile-job
 
-确认目录内包含 `app/`、`migrations/`、`scripts/`、`deploy/`、`web/dist/index.html`。
-
-### 3.2 部署免编译 Python 3.12 运行时并创建虚拟环境
-
-Ubuntu 18.04 系统默认只有 Python 3.6。使用随包附带的独立 Python 3.12（无需 `apt` 和源码编译，也不会破坏系统 Python 3.6）：
-
-```bash
-# 解压独立 Python 3.12 到 /opt/exile-job/python312
+# 2) 解压免编译 Python 3.12 到 /opt/exile-job/python312（给 exile-job 和 zwy-task 共用）
 sudo mkdir -p /opt/exile-job/python312
 sudo tar -xzf /tmp/exile-job-release/runtime/python-3.12.13-linux-x86_64-glibc217.tar.gz \
   -C /opt/exile-job/python312 --strip-components=1
 
-# 验证 Python 3.12 可正常运行
-/opt/exile-job/python312/bin/python3.12 --version
-
-# 创建项目独立虚拟环境 .venv
-cd /opt/exile-job
-/opt/exile-job/python312/bin/python3.12 -m venv .venv
-```
-
-> 若服务器本身已安装 Python 3.12（例如 conda / pyenv），可跳过解压步骤，直接用你已有的 `python3.12 -m venv /opt/exile-job/.venv`。
-
-#### 可选：安装离线 `uv`（静态编译，零 `glibc` 依赖）
-
-```bash
-# 将 uv 与 uvx 解压安装到 /usr/local/bin（全局可用）
+# 3) 安装静态版 uv 到 /usr/local/bin（全局可用，给 exile-job 和 zwy-task 共用）
 sudo tar -xzf /tmp/exile-job-release/runtime/uv-0.11.16-x86_64-unknown-linux-musl.tar.gz \
   -C /usr/local/bin --strip-components=1
 
+# 4) 给 exile-job 创建独立虚拟环境 .venv
+cd /opt/exile-job
+sudo /opt/exile-job/python312/bin/python3.12 -m venv .venv
+
+# 5) 解压 47 个离线依赖库并离线安装（--no-index 表示严禁联网）
+tar -xzf /tmp/exile-job-release/ej_20261218_v0.1.0/exile-job-wheels-ubuntu18-x86_64-cp312.tar.gz \
+  -C /tmp/exile-job-release/ej_20261218_v0.1.0/
+
+sudo .venv/bin/pip install --no-index \
+  --find-links=/tmp/exile-job-release/ej_20261218_v0.1.0/exile-job-wheels/wheels \
+  -r deploy/requirements-prod.txt
+```
+
+#### 检查 Python 环境是否装好
+
+```bash
+/opt/exile-job/.venv/bin/python -c "import fastapi, uvicorn, sqlalchemy, asyncmy, redis, cryptography, bcrypt, alembic; print('PYTHON_ENV_OK')"
 uv --version
 ```
 
-安装后既可用 `.venv/bin/pip`，也可用极速离线的 `uv pip install`（需加 `--offline --no-index`，例如）：
-
-```bash
-cd /opt/exile-job
-uv pip install --python .venv/bin/python --offline --no-index \
-  --find-links /tmp/exile-job-release/20261216_v0.1.0/exile-job-wheels/wheels \
-  -r deploy/requirements-prod.txt
-```
-
-### 3.3 离线安装全部 Python 依赖库（无外网）
-
-```bash
-# 解压离线 wheel 包
-tar -xzf /tmp/exile-job-release/20261216_v0.1.0/exile-job-wheels-ubuntu18-x86_64-cp312.tar.gz \
-  -C /tmp/exile-job-release/20261216_v0.1.0/
-
-# 可选：校验单个 wheel 摘要
-(cd /tmp/exile-job-release/20261216_v0.1.0/exile-job-wheels && sha256sum -c WHEEL_SHA256SUMS.txt)
-
-# 离线全量安装（--no-index 严禁联网）
-cd /opt/exile-job
-.venv/bin/pip install --no-index \
-  --find-links=/tmp/exile-job-release/20261216_v0.1.0/exile-job-wheels/wheels \
-  -r deploy/requirements-prod.txt
-
-# 验证核心模块可正常导入（尤其是 asyncmy / cryptography / bcrypt / fastapi / uvicorn）
-.venv/bin/python -c "import fastapi, uvicorn, sqlalchemy, asyncmy, redis, cryptography, bcrypt, alembic; print('PYTHON_ENV_OK')"
-```
+**看到什么算成功**：终端打印 `PYTHON_ENV_OK` 和 `uv 0.11.16` 且没有任何报错！
 
 ---
 
-## 4. 配置生产环境变量（`.env.production`）
+### 第 4 步：生成安全密钥，并填写生产配置文件 `.env.production`
 
-### 4.1 先生成强随机密钥（务必妥善备份！）
+**这一步在干嘛**：生成两个加密密钥，把 MySQL / Redis 地址填进 `/opt/exile-job/.env.production`。
+
+#### 4.1 先生成两个随机密钥
 
 ```bash
 cd /opt/exile-job
-
-# 1) 生成 SECRET_KEY（用于会话签名）
 .venv/bin/python -c "import secrets; print('SECRET_KEY=' + secrets.token_urlsafe(48))"
-
-# 2) 生成 CRYPTO_MASTER_KEY（用于 Fernet 加密存储凭据与告警 Webhook）
 .venv/bin/python -c "from cryptography.fernet import Fernet; print('CRYPTO_MASTER_KEY=' + Fernet.generate_key().decode())"
 ```
 
-> **重要警告**：`CRYPTO_MASTER_KEY` 一旦启用并录入了凭据或告警渠道，**绝不可丢失或随意更换**，否则已加密落库的密钥将无法解密！请将两个密钥记录在运维密钥库或安全备份中。
+> **务必把这两行复制保存到一个安全的地方！** 尤其是 `CRYPTO_MASTER_KEY`，它用来加密存进数据库的凭据和告警 Webhook，**以后绝对不能丢、也不能随便改**，否则已经录入的密码会解不开。
 
-### 4.2 编辑 `/opt/exile-job/.env.production`
+#### 4.2 编辑 `/opt/exile-job/.env.production`
 
-参考下方生产配置模板修改 `/opt/exile-job/.env.production`（并限制文件权限 `chmod 600`）：
+打开配置文件：
+
+```bash
+sudo vim /opt/exile-job/.env.production
+```
+
+直接复制下面整份内容覆盖进去，**你只需要改标了 `⬅️ 必改` 的 3~4 处，其余全部照抄不用动**：
 
 ```ini
 ENV=production
 DEBUG=False
 DOCS_ENABLE=False
 
-# 替换为 4.1 生成的随机强密钥
-SECRET_KEY=请替换为随机生成的SECRET_KEY
-CRYPTO_MASTER_KEY=请替换为随机生成的CRYPTO_MASTER_KEY
+# ⬅️ 必改：粘贴 4.1 生成的两行密钥
+SECRET_KEY=请替换为刚才生成的SECRET_KEY
+CRYPTO_MASTER_KEY=请替换为刚才生成的CRYPTO_MASTER_KEY
 
-# 后端仅监听本机回环，统一由 Nginx 反向代理对外暴露
+# 后端只监听本机 7701，外面统一走 Nginx 访问
 RUN_HOST=127.0.0.1
 RUN_PORT=7701
 SENSITIVE_HEADERS=authorization,cookie,set-cookie,x-api-key
 
-# 前后端经同一 Nginx 同源访问时无需开放跨域；如需独立域名跨域请填写精确源地址
 ALLOW_ORIGINS=["*"]
 ALLOW_CREDENTIALS=False
 ALLOW_METHODS=["*"]
 ALLOW_HEADERS=["*"]
 
-# MySQL 生产数据库
+# ⬅️ 必改：填你第 2 步建好的 MySQL 账号密码
 DB_BACKEND=mysql
 MYSQL_HOSTNAME=127.0.0.1
 MYSQL_PORT=3306
@@ -202,7 +192,7 @@ MYSQL_USERNAME=exile_job
 MYSQL_PASSWORD=请替换为MySQL密码
 MYSQL_DATABASE=exile_job
 
-# Redis 生产缓存与调度唤醒（单 Worker 可 False，生产有 Redis 强烈建议 True）
+# ⬅️ 按实际改：如果本机有 Redis 保持 True（有密码填 REDIS_PWD）；若没装 Redis 改成 False
 REDIS_ENABLED=True
 REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
@@ -210,188 +200,184 @@ REDIS_PWD=
 REDIS_DB=0
 DECODE_RESPONSES=True
 
-# 单 Worker 一体化部署设为 True（若后续拆分为多 Worker + 独立 scheduler_worker，则 API 侧改为 False）
+# 首次上线采用单进程一体化部署（API + 调度器一起跑），保持 True
 SCHEDULER_ENABLED=True
 
-# 关键：内网 HTTP 访问保持 False；仅当 Nginx 启用 HTTPS 时改为 True（否则浏览器会丢弃刷新 Cookie）
+# 关键：内网直接用 http://IP 访问时必须保持 False（只有配了 HTTPS 才改 True）
 AUTH_REFRESH_COOKIE_SECURE=False
 
-# 关键：若 HTTP 类型任务需要回调内网 IP（10.x / 172.16.x / 192.168.x / 127.0.0.1），必须设为 True
+# 关键：允许 HTTP 任务请求内网 IP（10.x / 172.16.x / 192.168.x）
 EXECUTOR_HTTP_ALLOW_PRIVATE_NETWORK=True
-
-# 可选：限制命令执行器允许的工作目录白名单（JSON 数组，留空 [] 表示不限制）
 EXECUTOR_COMMAND_ALLOWED_CWDS=[]
 ```
 
-限制敏感配置文件权限：
+保存退出后收紧文件权限：
 
 ```bash
-chmod 600 /opt/exile-job/.env.production
+sudo chmod 600 /opt/exile-job/.env.production
 ```
 
 ---
 
-## 5. 数据库迁移与初始化管理员
+### 第 5 步：自动建表 + 创建管理员账号
 
-> 注意：每次在命令行执行生产环境维护脚本时，必须带上 `FAST_API_ENV=production`（否则默认读取 `.env.development` 的 SQLite！）。
+**这一步在干嘛**：往刚建好的 MySQL `exile_job` 库里自动建 13 张 `ej_*` 表，并创建一个用来登录网页后台的超级管理员账号。
+
+> **注意**：在命令行跑生产维护命令时，前面必须带上 `FAST_API_ENV=production`（不带的话会误读本地开发配置）。
 
 ```bash
 cd /opt/exile-job
 
-# 1) 执行 Alembic 数据库建表与升级（创建 13 张 ej_* 表）
-FAST_API_ENV=production .venv/bin/alembic upgrade head
+# 1) 自动创建全部 13 张 ej_* 数据表
+sudo FAST_API_ENV=production .venv/bin/alembic upgrade head
 
-# 2) 验证数据库结构与 ORM 模型完全一致
-FAST_API_ENV=production .venv/bin/alembic check
+# 2) 核对表结构无异常
+sudo FAST_API_ENV=production .venv/bin/alembic check
 
-# 3) 初始化超级管理员账号（密码至少 8 位）
-FAST_API_ENV=production .venv/bin/python scripts/init_admin.py \
+# 3) 创建超级管理员账号（密码至少 8 位，请改成你自己的强密码）
+sudo FAST_API_ENV=production .venv/bin/python scripts/init_admin.py \
   --username admin \
   --password '请替换为管理员强密码'
 ```
 
+**看到什么算成功**：`alembic upgrade head` 正常执行完毕、`alembic check` 输出 `No new upgrade operations detected.`、`init_admin.py` 提示管理员创建成功。
+
 ---
 
-## 6. 配置 Nginx 反向代理与前端静态托管
+### 第 6 步：配好 Nginx 网页入口 + 启动后台常驻服务
+
+**这一步在干嘛**：把现成的 Nginx 配置和 `systemd` 后台托管配置复制到系统目录并启动。
+
+#### 6.1 启用 Nginx 配置（把网页挂到 80 端口）
 
 ```bash
-# 1) 复制工程内置的 Nginx 配置
+# 1) 复制配置
 sudo cp /opt/exile-job/deploy/nginx/exile-job.conf /etc/nginx/sites-available/exile-job.conf
 
-# 2) 如需修改监听端口（默认 80）或 server_name，编辑该文件
+# 2) 如果 80 端口已经被别的服务占用了，打开下面这行把 listen 80; 改成比如 listen 8080;
 # sudo vim /etc/nginx/sites-available/exile-job.conf
 
-# 3) 启用站点（若 80 端口与默认站点冲突，可移除 default 软链或改用其他端口如 8080）
+# 3) 启用站点（若 80 端口与系统自带 default 冲突，顺手去掉 default 软链）
 sudo ln -sf /etc/nginx/sites-available/exile-job.conf /etc/nginx/sites-enabled/exile-job.conf
 # sudo rm -f /etc/nginx/sites-enabled/default
 
-# 4) 校验 Nginx 语法并平滑重载
+# 4) 检查语法并生效
 sudo nginx -t
 sudo systemctl reload nginx
 ```
 
-> **为什么 Nginx 配置中单独写了 `/api/v1/runs/.+/logs/stream`？**  
-> 执行详情与侧滑日志抽屉通过 SSE 实时推送子进程输出，必须显式关闭 `proxy_buffering off` 并保持 `HTTP/1.1` 长连接，否则 Nginx 会攒满缓冲区才吐出日志。
-
----
-
-## 7. 配置服务端后台常驻运行（Ubuntu 原生 `systemd`）
-
-使用 Ubuntu 18.04 原生自带的 `systemd` 托管服务，无需额外安装 Supervisor，原生支持开机自启、崩溃自动拉起与 `journald` 日志轮转：
+#### 6.2 启动 `exile-job` 后台服务并设为开机自启
 
 ```bash
-# 1) 安装 systemd 服务单元（按需检查文件内 User / WorkingDirectory）
 sudo cp /opt/exile-job/deploy/systemd/exile-job-api.service /etc/systemd/system/
-
-# 2) 重载配置、设置开机自启并立即启动
 sudo systemctl daemon-reload
 sudo systemctl enable --now exile-job-api
-
-# 3) 查看运行状态与实时日志
 sudo systemctl status exile-job-api --no-pager
-sudo journalctl -u exile-job-api -f -n 100
 ```
 
-常用运维命令：
+**看到什么算成功**：`nginx -t` 显示 `syntax is ok / test is successful`，`systemctl status exile-job-api` 显示绿色的 **`active (running)`**。
+
+---
+
+### 第 7 步：验收上线成功（+ 开启日志定期清理）
+
+#### 7.1 先在服务器跑 2 条命令自检
 
 ```bash
-sudo systemctl restart exile-job-api   # 重启服务（改配置或发版后）
-sudo systemctl stop exile-job-api      # 停止服务
-sudo journalctl -u exile-job-api --since "1 hour ago"
+# 1) 检查后端 + MySQL + Redis 全部就绪（看到 ready / ok 即正常）
+curl -sS http://127.0.0.1:7701/api/v1/health/ready; echo ""
+
+# 2) 检查通过 Nginx 访问前端和接口是否正常
+curl -I http://127.0.0.1/ | head -n 1
+curl -sS http://127.0.0.1/api/v1/health; echo ""
 ```
 
-### 未来扩展：多 Worker + 独立调度进程切换方式
+#### 7.2 打开浏览器完成最终验收
 
-当任务量增大、需要把 API 扩展为多进程（如 `--workers 4`）时：
-1. 在 `.env.production` 中修改 `SCHEDULER_ENABLED=False` 并确保 `REDIS_ENABLED=True`；
-2. 将 `/etc/systemd/system/exile-job-api.service` 中的 `--workers 1` 改为 `--workers 4`；
+在浏览器访问 `http://<内网服务器IP>`（如果第 6.1 步改了端口就访问 `http://<内网服务器IP>:8080`）：
+
+1. 用第 5 步创建的 `admin` 账号登录，**按一下 F5 刷新页面**，确认不会掉登录。
+2. 点左侧 **「系统管理 → 节点监控」**，确认能看到一个状态为 `online` 且带 **`Leader`** 标记的节点。
+3. 试跑一条自带测试任务：新建一个 `command` 任务，命令填 `/opt/exile-job/.venv/bin/python -u /opt/exile-job/examples/demo_metric_job.py`，点 **保存并立即试跑**，确认日志抽屉能逐行实时打印且退出码为 `0`。
+4. **强烈建议顺手建 1 个内置清理任务（防日志越积越多撑爆磁盘）**：
+   - 新建任务 -> 执行器类型选 **`builtin`** -> 函数选 **`cleanup_history_task`** -> Cron 填 **`30 3 * * *`**（每天凌晨 3:30 自动清理过期历史记录与日志）。
+
+**到这里，`exile-job` 就已经全部部署并上线成功了！** 接下来直接按照 `zwy-task` 的 `DEPLOY_UBUNTU18_OFFLINE.md` 把业务脚本放上来并配进网页即可。
+
+---
+
+## 附录：以后维护时才需要看的内容（首次部署可先跳过）
+
+### A. 日常重启与查看日志
+
+```bash
+sudo systemctl restart exile-job-api          # 改完配置或发版后重启
+sudo systemctl stop exile-job-api             # 停止服务
+sudo systemctl status exile-job-api           # 查看是否在运行
+sudo journalctl -u exile-job-api -f -n 100    # 实时滚动查看最近 100 行日志
+```
+
+### B. 以后只改了代码，怎么快速更新与回滚？
+
+1. 在有外网的开发机（重新编译前端 + 1 秒只打代码包，仅 ~0.6 MB）：
+   ```bash
+   npm --prefix web run build
+   .venv/bin/python deploy/build_offline_bundle.py --app-only --tag ej_20261225_v0.1.1
+   ```
+2. 把新 `exile-job-app-v0.1.1.tar.gz` 传到服务器，**先备份库，再解压（务必带 `--exclude='.env.production'` 保护生产密码！）**：
+   ```bash
+   mysqldump -u exile_job -p exile_job > /tmp/exile_job_backup_$(date +%F_%H%M).sql
+   sudo tar -xzf /tmp/exile-job-release/ej_20261225_v0.1.1/exile-job-app-v0.1.1.tar.gz \
+     --exclude='.env.production' -C /opt/exile-job
+   cd /opt/exile-job
+   sudo FAST_API_ENV=production .venv/bin/alembic upgrade head
+   sudo systemctl restart exile-job-api
+   ```
+3. 如需回滚代码：把上面 `tar -xzf` 换成上一日期目录的 `exile-job-app-*.tar.gz`（同样加 `--exclude='.env.production'`），再 `sudo systemctl restart exile-job-api` 即可。
+
+### C. 以后新加了 Python 依赖库，怎么离线增量更新？
+
+1. 在开发机对比上次发布目录，自动生成增量依赖包：
+   ```bash
+   npm --prefix web run build
+   .venv/bin/python deploy/build_offline_bundle.py --skip-python --since release/ej_20261218_v0.1.0 --tag ej_20261230_v0.2.0
+   ```
+2. 把新代码包和 `exile-job-wheels-delta-ubuntu18-x86_64-cp312.tar.gz` 传到服务器：
+   ```bash
+   tar -xzf /tmp/exile-job-release/ej_20261230_v0.2.0/exile-job-wheels-delta-ubuntu18-x86_64-cp312.tar.gz \
+     -C /tmp/exile-job-release/ej_20261230_v0.2.0/
+   cd /opt/exile-job
+   sudo .venv/bin/pip install --no-index \
+     --find-links=/tmp/exile-job-release/ej_20261230_v0.2.0/exile-job-wheels-delta/wheels \
+     -r /tmp/exile-job-release/ej_20261230_v0.2.0/exile-job-wheels-delta/requirements-delta.txt
+   ```
+   随后按附录 B 覆盖代码包、跑 `alembic upgrade head` 并重启即可。
+
+### D. 以后任务量大了，怎么切多 Worker + 独立调度进程？
+
+1. 在 `/opt/exile-job/.env.production` 里把 `SCHEDULER_ENABLED=True` 改成 `False`，并确认 `REDIS_ENABLED=True`；
+2. 编辑 `/etc/systemd/system/exile-job-api.service`，把 `--workers 1` 改成 `--workers 4`；
 3. 启用独立调度进程：
+   ```bash
+   sudo cp /opt/exile-job/deploy/systemd/exile-job-scheduler.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl restart exile-job-api
+   sudo systemctl enable --now exile-job-scheduler
+   ```
 
-```bash
-sudo cp /opt/exile-job/deploy/systemd/exile-job-scheduler.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl restart exile-job-api
-sudo systemctl enable --now exile-job-scheduler
-```
+### E. 可选校验与常见踩坑一句话排查
 
----
+- **可选：拷贝后校验文件有没有传坏**：
+  ```bash
+  (cd /tmp/exile-job-release/runtime && sha256sum -c SHA256SUMS.txt)
+  (cd /tmp/exile-job-release/ej_20261218_v0.1.0 && sha256sum -c SHA256SUMS.txt)
+  ```
 
-## 8. 上线验收清单
-
-```bash
-# 1) 检查后端健康与 MySQL / Redis 连通性（应返回 HTTP 200 及 db/redis ready）
-curl -sS http://127.0.0.1:7701/api/v1/health/ready
-echo ""
-
-# 2) 检查通过 Nginx 代理访问接口与前端首页
-curl -I http://127.0.0.1/
-curl -sS http://127.0.0.1/api/v1/health
-echo ""
-```
-
-随后在浏览器访问 `http://<内网服务器IP>`（或自定义的 Nginx 端口）：
-1. 使用 `admin` 登录控制台，确认页面刷新后会话不丢失（验证 Refresh Cookie 生效）；
-2. 进入 **系统管理 → 节点监控**，确认出现 `online` 且带 `Leader` 标记的调度节点；
-3. 新建一条 `command` 测试任务，执行命令填写 `/opt/exile-job/.venv/bin/python -u /opt/exile-job/examples/demo_metric_job.py`，点击 **保存并立即试跑**，确认日志终端逐行实时输出且 `exit_code=0`；
-4. 验证重启自启：`sudo systemctl restart exile-job-api` 后再次检查 `/api/v1/health/ready` 与节点状态。
-
----
-
-## 9. 遗漏补充与内网生产避坑指南
-
-以下是首次在 Ubuntu 18.04 内网服务器部署时最容易踩坑、但容易遗漏的事项，已为你一并处理或列出应对方法：
-
-1. **Ubuntu 18.04 `glibc 2.27` 兼容性坑（已自动避开）**：
-   - `uv.lock` 中原本包含 PostgreSQL 驱动 `asyncpg==0.32.0`，该包仅提供 `manylinux_2_28`（要求 `glibc >= 2.28`），在 Ubuntu 18.04 上直接离线安装会报错。
-   - 本次生成的 `deploy/requirements-prod.txt` 和离线 wheel 包已自动剔除 `asyncpg`（生产使用 MySQL `asyncmy`），其余 47 个库全部经过 `glibc <= 2.27` 与依赖闭环校验。
-2. **业务脚本的虚拟环境与运行账号权限**：
-   - 你原有的定时脚本（如 `metric_update.py`）依赖各自独立的第三方库（如 `requests`、`pymysql` 等）。在平台配置 `command` 任务时，**执行命令应填写该业务工程自己虚拟环境的 Python 绝对路径**（例如 `/opt/your-proj/.venv/bin/python -u metric_update.py`）并填写对应 `cwd`，不要与 `/opt/exile-job/.venv` 混用。
-   - 确认 `exile-job-api.service` 中的 `User=` 账号对这些业务脚本目录、日志目录及目标数据库/内网接口拥有读写和执行权限。
-3. **HTTP 与 HTTPS 下的登录态 Cookie 坑**：
-   - 内网若直接用 `http://<IP>` 访问，`.env.production` 必须保持 `AUTH_REFRESH_COOKIE_SECURE=False`；一旦改成 `True` 而未启用 HTTPS，浏览器会拒收 `ej_refresh_token` Cookie，导致刷新页面即掉登录。
-4. **内网 HTTP 任务 SSRF 防护开关**：
-   - 生产默认 `EXECUTOR_HTTP_ALLOW_PRIVATE_NETWORK=False` 会拦截所有私网 IP（`10.x`、`172.16-31.x`、`192.168.x`、`127.0.0.1`）的 HTTP 任务回调。若你的 HTTP 任务要调内网接口，请务必在 `.env.production` 中显式改为 `True`。
-5. **历史执行记录与日志定期清理（防磁盘打满）**：
-   - 平台内置了白名单清理函数 `cleanup_history_task`（按 `.env.production` 中的 `RETENTION_RUN_DAYS=30`、`RETENTION_LOG_DAYS=14`、`RETENTION_DELIVERY_DAYS=30` 清理历史表数据）。
-   - 建议上线后立即在控制台创建一个每天凌晨 `03:30` 执行的 `builtin` 类型任务，选择 `cleanup_history_task`，避免长期运行导致 `ej_job_run_logs` 表膨胀。
-6. **Nginx 端口与系统防火墙最小暴露**：
-   - FastAPI 仅绑定 `127.0.0.1:7701`，不对外网/局域网直接暴露；仅通过防火墙（如 `ufw allow 80/tcp`）放行 Nginx 端口。
-7. **Swagger `/docs` 离线外链问题**：
-   - 生产环境建议保持 `DOCS_ENABLE=False`（既安全又避免无外网时 Swagger UI 加载不到 `cdn.jsdelivr.net` 资源）。
-8. **后续离线发版（纯代码 / 新增依赖）与快速回滚步骤**：
-   - **场景 A：纯代码更新（未新增 Python 依赖，1 秒出包、仅传 ~0.6 MB）**
-     ```bash
-     # 1) 在有外网的开发机打包（自动生成当天目录 release/YYYYMMDD_vX.Y.Z/）
-     npm --prefix web run build
-     .venv/bin/python deploy/build_offline_bundle.py --app-only
-
-     # 2) 内网服务器备份数据库后覆盖代码（务必加 --exclude 保护生产 .env.production！）
-     mysqldump -u exile_job -p exile_job > /tmp/exile_job_backup_$(date +%F_%H%M).sql
-     sudo tar -xzf /tmp/exile-job-release/YYYYMMDD_vX.Y.Z/exile-job-app-vX.Y.Z.tar.gz \
-       --exclude='.env.production' -C /opt/exile-job
-     cd /opt/exile-job
-     FAST_API_ENV=production .venv/bin/alembic upgrade head
-     sudo systemctl restart exile-job-api
-     ```
-   - **场景 B：新增或升级 Python 依赖库（自动生成极小增量库包）**
-     ```bash
-     # 1) 在有外网的开发机基于上一次发布目录生成增量包（同时保留全量包）
-     npm --prefix web run build
-     .venv/bin/python deploy/build_offline_bundle.py --skip-python --since release/20261216_v0.1.0
-
-     # 2) 内网服务器仅拷贝当次目录中的 app 包 + wheels-delta 增量包并离线安装
-     tar -xzf /tmp/exile-job-release/YYYYMMDD_vX.Y.Z/exile-job-wheels-delta-ubuntu18-x86_64-cp312.tar.gz \
-       -C /tmp/exile-job-release/YYYYMMDD_vX.Y.Z/
-     cd /opt/exile-job
-     .venv/bin/pip install --no-index \
-       --find-links=/tmp/exile-job-release/YYYYMMDD_vX.Y.Z/exile-job-wheels-delta/wheels \
-       -r /tmp/exile-job-release/YYYYMMDD_vX.Y.Z/exile-job-wheels-delta/requirements-delta.txt
-     # 随后按场景 A 覆盖 app 包、执行 alembic upgrade head 并重启服务
-     ```
-   - **场景 C：快速回滚**
-     ```bash
-     # 重新解压上一日期目录的 app 包（保留 .env.production），重启服务即可回退代码与前端
-     sudo tar -xzf /tmp/exile-job-release/20261216_v0.1.0/exile-job-app-v0.1.0.tar.gz \
-       --exclude='.env.production' -C /opt/exile-job
-     sudo systemctl restart exile-job-api
-     ```
+| 现象 / 报错 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 登录成功后一刷新页面就退回登录页 | 用 `http://IP` 访问但 `.env.production` 把 `AUTH_REFRESH_COOKIE_SECURE` 设成了 `True` | 改为 `AUTH_REFRESH_COOKIE_SECURE=False` 并重启服务（只有启用 HTTPS 才改 `True`） |
+| 跑 HTTP 类型任务调内网 IP 报错被拦截 | SSRF 防护默认拦截私网 IP | `.env.production` 中确认 `EXECUTOR_HTTP_ALLOW_PRIVATE_NETWORK=True` 并重启 |
+| 执行 `alembic` 或 `init_admin.py` 建到了本地 SQLite 没进 MySQL | 命令前面忘了加 `FAST_API_ENV=production` | 务必写成 `sudo FAST_API_ENV=production .venv/bin/alembic upgrade head` |
+| 实时日志抽屉卡到任务结束才一次性刷出 | Nginx 没用工程自带的 `deploy/nginx/exile-job.conf` 或漏了 `proxy_buffering off` | 确认 `/api/v1/runs/.+/logs/stream` 段已关闭缓冲，且业务命令带了 `python -u` |
+| 80 端口被占导致 `nginx` 启动失败 | 服务器已有其他网站占了 80 端口 | 改 `/etc/nginx/sites-available/exile-job.conf` 里的 `listen 80;` 为 `listen 8080;` 并重载 Nginx |
+| 为什么离线包只有 47 个库、没有 `asyncpg` | Ubuntu 18.04 的 `glibc` 是 2.27，`asyncpg` 需要 `glibc >= 2.28` 且生产用 MySQL (`asyncmy`) | 打包脚本已自动剔除 `asyncpg`，无需手动处理 |

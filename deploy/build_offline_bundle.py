@@ -172,19 +172,75 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download_file(url: str, dest: Path, expected_sha256: str | None = None) -> None:
-    """下载文件并在提供摘要时强制校验 SHA-256。"""
+def download_file(url: str, dest: Path, expected_sha256: str | None = None, *, retries: int = 3) -> None:
+    """下载文件并在提供摘要时强制校验 SHA-256（支持超时重试）。"""
     if dest.exists() and expected_sha256 and sha256_file(dest) == expected_sha256:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "exile-job-offline-packager/1.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp, dest.open("wb") as out:
-        shutil.copyfileobj(resp, out)
-    if expected_sha256:
-        actual = sha256_file(dest)
-        if actual != expected_sha256:
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "exile-job-offline-packager/1.0"})
+            with urllib.request.urlopen(req, timeout=45) as resp, dest.open("wb") as out:
+                shutil.copyfileobj(resp, out)
+            if expected_sha256:
+                actual = sha256_file(dest)
+                if actual != expected_sha256:
+                    dest.unlink(missing_ok=True)
+                    raise RuntimeError(f"文件校验失败 {dest.name}: 期望 {expected_sha256}，实际 {actual}")
+            return
+        except Exception as exc:
+            last_err = exc
             dest.unlink(missing_ok=True)
-            raise RuntimeError(f"文件校验失败 {dest.name}: 期望 {expected_sha256}，实际 {actual}")
+            if attempt < retries:
+                print(f"    [retry {attempt}/{retries}] 下载 {dest.name} 失败 ({exc})，重试中...", flush=True)
+    raise RuntimeError(f"下载 {dest.name} 失败: {last_err}") from last_err
+
+
+def load_local_wheel_cache(cache_archives: list[Path]) -> dict[str, tuple[Path, str]]:
+    """索引本地历史 wheelhouse 压缩包（filename -> (archive_path, member_name)），用于免联网复用。"""
+    index: dict[str, tuple[Path, str]] = {}
+    for archive in cache_archives:
+        if not archive.is_file():
+            continue
+        try:
+            with tarfile.open(archive, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if member.isfile() and member.name.endswith(".whl"):
+                        fname = member.name.rsplit("/", 1)[-1]
+                        index.setdefault(fname, (archive, member.name))
+        except (tarfile.TarError, OSError):
+            continue
+    return index
+
+
+def try_extract_cached_wheel(
+    filename: str,
+    dest: Path,
+    expected_sha256: str | None,
+    cache_index: dict[str, tuple[Path, str]],
+) -> bool:
+    """从本地历史 wheelhouse 中提取指定 wheel，仅当 SHA-256 与 uv.lock 完全匹配时才复用。"""
+    entry = cache_index.get(filename)
+    if entry is None:
+        return False
+    archive_path, member_name = entry
+    try:
+        with tarfile.open(archive_path, "r:gz") as tf:
+            extracted = tf.extractfile(member_name)
+            if extracted is None:
+                return False
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("wb") as out:
+                shutil.copyfileobj(extracted, out)
+    except (tarfile.TarError, OSError):
+        dest.unlink(missing_ok=True)
+        return False
+
+    if expected_sha256 and sha256_file(dest) != expected_sha256:
+        dest.unlink(missing_ok=True)
+        return False
+    return True
 
 
 def _is_marker_applicable_linux_py312(marker: str) -> bool:
@@ -350,11 +406,11 @@ def ensure_runtime_bundles() -> None:
 def parse_args() -> argparse.Namespace:
     """解析离线打包命令行参数。"""
     parser = argparse.ArgumentParser(description="构建 exile-job Ubuntu 18.04 (x86_64) 按日期分目录的离线部署包")
-    parser.add_argument("--tag", default="", help="本次发布目录名（默认 YYYYMMDD_v<version>，如 20261216_v0.1.0）")
+    parser.add_argument("--tag", default="", help="本次发布目录名（默认 ej_YYYYMMDD_v<version>，如 ej_20261218_v0.1.0）")
     parser.add_argument("--app-only", action="store_true", help="仅打包干净工程代码与前端 dist（纯代码迭代时 1 秒完成）")
     parser.add_argument("--runtime-only", action="store_true", help="仅下载/更新 release/runtime/ 中的 Python 3.12 与 uv 离线包")
     parser.add_argument("--skip-python", action="store_true", help="跳过下载/更新 release/runtime/ 公共基础运行时")
-    parser.add_argument("--since", default="", help="对比指定历史发布目录（如 release/20261216_v0.1.0），额外生成增量依赖包")
+    parser.add_argument("--since", default="", help="对比指定历史发布目录（如 release/ej_20261218_v0.1.0），额外生成增量依赖包")
     return parser.parse_args()
 
 
@@ -370,7 +426,7 @@ def main() -> None:
         raise RuntimeError("未找到 web/dist/index.html，请先执行 npm --prefix web run build")
 
     version = read_project_version()
-    tag = args.tag.strip() or f"{date.today():%Y%m%d}_v{version}"
+    tag = args.tag.strip() or f"ej_{date.today():%Y%m%d}_v{version}"
     out_dir = RELEASE_DIR / tag
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f">>> 本次发布目录: {out_dir.relative_to(ROOT_DIR)}")
@@ -421,19 +477,28 @@ def main() -> None:
             included_names: set[str] = set()
             downloaded_map: dict[str, tuple[str, str, Path, str]] = {}
 
+            candidate_archives = sorted(
+                RELEASE_DIR.glob("*/exile-job-wheels-ubuntu18-x86_64-cp312.tar.gz"),
+                reverse=True,
+            )
+            wheel_cache = load_local_wheel_cache(candidate_archives)
+
             for idx, (name, ver, wheel) in enumerate(selected, start=1):
                 url = wheel["url"]
                 filename = url.rsplit("/", 1)[-1]
                 expected_hash = wheel.get("hash", "")
                 expected_sha256 = expected_hash.split(":", 1)[1] if expected_hash.startswith("sha256:") else None
                 dest = wheels_dir / filename
-                download_file(url, dest, expected_sha256=expected_sha256)
+                reused = try_extract_cached_wheel(filename, dest, expected_sha256, wheel_cache)
+                if not reused:
+                    download_file(url, dest, expected_sha256=expected_sha256)
                 actual_sha = sha256_file(dest)
                 wheel_sums.append(f"{actual_sha}  wheels/{filename}")
                 norm_name = normalize_pkg_name(name)
                 included_names.add(norm_name)
                 downloaded_map[norm_name] = (name, ver, dest, actual_sha)
-                print(f"  - [{idx:02d}/{len(selected):02d}] {name}=={ver} -> {filename}")
+                src_tag = " [cached]" if reused else ""
+                print(f"  - [{idx:02d}/{len(selected):02d}] {name}=={ver} -> {filename}{src_tag}", flush=True)
 
             verify_wheelhouse_closure(wheels_dir, included_names)
             shutil.copy2(REQUIREMENTS_OUT, bundle_root / "requirements-prod.txt")
