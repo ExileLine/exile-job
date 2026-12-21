@@ -1,19 +1,21 @@
-# exile-job 首次上线保姆级部署手册（CentOS 7.9 离线内网）
+# exile-job 首次上线保姆级部署手册（Linux x86_64 离线内网｜通用适配 Debian 12 / CentOS 7.9）
 
-> 这份文档专为 **CentOS 7.9 (`x86_64`, `glibc 2.17`) 首次内网离线部署**编写：不用懂复杂原理，按顺序照着 **7 步** 复制命令执行就能把平台跑起来。
+> 这份文档专为 **Linux x86_64 首次内网离线部署**编写：**一套通用离线包（`exile-job-wheels-linux-x86_64-cp312.tar.gz` + `runtime/`）同时兼容 Debian 12 bookworm (`glibc 2.36`) 和 CentOS 7.9 (`glibc 2.17`)**，打包一次即可部署到两类服务器。
 >
 > **和 `zwy-task` 同机部署提示**：请**先按本文装好 `exile-job`**。过程中会把公用的 Python 3.12（`/opt/python3.12` + `/usr/local/bin/python3.12`）和 `uv`（`/usr/local/bin/uv`）一次性装到宿主机全局环境，后面装 `zwy-task` 时直接复用这套即可，不用重复装第二遍。
+>
+> **部署目录说明**：下文统一以 `/opt/exile-job` 为例；如果你习惯部署在 `/srv/exile-job`，只需把下文命令、`deploy/nginx/exile-job.conf` 中的 `root` 以及 `deploy/systemd/exile-job-api.service` 中的 `WorkingDirectory`/`ExecStart` 同步改成 `/srv/exile-job` 即可。
 
 ---
 
 ## 先花 30 秒看懂：服务器上会跑哪些东西？
 
 1. **Nginx（默认 80 端口，可改 8080）**：负责把前端网页展示给浏览器，顺便把 `/api/` 接口请求转发给本机的后端（前端已经提前打包进 `web/dist/`，服务器**不用装 Node.js**）。
-2. **`exile-job-api` 后台服务（只监听本机 `127.0.0.1:7701`）**：由 CentOS 7 自带的 `systemd` 托管，自带开机自启和挂了自动重启（**不用装 Supervisor**）。首次上线采用「单进程一体化模式」，API 接口和定时调度器在同一个进程里运行，最稳最省心。
+2. **`exile-job-api` 后台服务（只监听本机 `127.0.0.1:7701`）**：由系统自带的 `systemd` 托管，自带开机自启和挂了自动重启（**不用装 Supervisor**）。首次上线采用「单进程一体化模式」，API 接口和定时调度器在同一个进程里运行，最稳最省心。
 3. **MySQL / MariaDB + Redis**：服务器原本的数据库和缓存服务。
 4. **你打包出来的 `release/` 里，两个文件夹分别是干嘛的？**
-   - `release/runtime/`：**免安装的 Python 3.12.13（`glibc 2.17` 预编译）+ 静态链接 `uv`**（CentOS 7.9 系统自带的 Python 2.7 绑定了 `yum`，用这个直接解压就能跑 Python 3.12，完全不影响系统 Python 2.7）。
-   - `release/ej_20261218_v0.1.0/`：**本次工程代码 + 前端静态页 + 47 个离线 Python 依赖库**（全部 `manylinux2014` / `glibc <= 2.17` / `GLIBCXX <= 3.4.19`，以后换日期打包时，把命令里的 `ej_20261218_v0.1.0` 替换成实际目录名即可）。
+   - `release/runtime/`：**免安装的 Python 3.12.13（`glibc 2.17` 预编译）+ 静态链接 `uv`**（直接解压就能在 Debian 12 / CentOS 7.9 上运行，完全不影响系统自带 Python）。
+   - `release/ej_20261221_v0.1.0/`：**本次工程代码 + 前端静态页 + 47 个离线 Python 依赖库**（默认 `linux` 通用包按 `manylinux2014` / `glibc <= 2.17` / `GLIBCXX <= 3.4.19` 基线校验，一套包通吃 Debian 12 与 CentOS 7.9；以后换日期打包时，把命令里的 `ej_20261221_v0.1.0` 替换成实际目录名即可）。
 
 ---
 
@@ -25,17 +27,21 @@ cd /Users/yangyuexiong/Desktop/exile-job
 # 0) 每次改动过前端页面时，先重新构建前端静态产物 web/dist
 npm --prefix web run build
 
-# 1) 首次全量打包（生成 release/runtime/ 与 release/ej_YYYYMMDD_v0.1.0/）
+# 1) 首次全量打包（默认 --target linux 通用包，同时兼容 Debian 12 与 CentOS 7.9）
 uv run python deploy/build_offline_bundle.py
 
-# 2) 跳过 runtime（服务器已装过 Python 3.12 + uv 时使用）
+# 2) 跳过 runtime（服务器已装过 Python 3.12 + uv 时使用，推荐）
 uv run python deploy/build_offline_bundle.py --skip-python
 
-# 3) 后续纯代码更新（1 秒完成，只打干净代码与前端 dist 包）
+# 3) 可选：按需指定特定发行版基线（仅在未来引入 Debian 12 专属库时才需要用 --target debian12）
+uv run python deploy/build_offline_bundle.py --skip-python --target debian12
+uv run python deploy/build_offline_bundle.py --skip-python --target centos7
+
+# 4) 后续纯代码更新（1 秒完成，只打干净代码与前端 dist 包）
 uv run python deploy/build_offline_bundle.py --app-only --tag ej_20261225_v0.1.1
 
-# 4) 后续新增/升级了第三方库时，对比历史目录生成增量库包
-uv run python deploy/build_offline_bundle.py --skip-python --since release/ej_20261218_v0.1.0 --tag ej_20261230_v0.2.0
+# 5) 后续新增/升级了第三方库时，对比历史目录生成增量库包
+uv run python deploy/build_offline_bundle.py --skip-python --since release/ej_20261221_v0.1.0 --tag ej_20261230_v0.2.0
 ```
 
 ---
@@ -50,17 +56,17 @@ uv run python deploy/build_offline_bundle.py --skip-python --since release/ej_20
 mkdir -p /tmp/exile-job-release
 ```
 
-用你平时传文件的方式（SFTP / FinalShell / Xftp / `scp` 等），把开发机 `exile-job/release/` 里的 **`runtime/`** 和 **`ej_20261218_v0.1.0/`** 这 2 个文件夹传进去。
+用你平时传文件的方式（SFTP / FinalShell / Xftp / `scp` 等），把开发机 `exile-job/release/` 里的 **`runtime/`** 和 **`ej_20261221_v0.1.0/`** 这 2 个文件夹传进去。
 
 传完后在服务器上看一眼，确认文件都在：
 
 ```bash
-ls -lh /tmp/exile-job-release/runtime /tmp/exile-job-release/ej_20261218_v0.1.0
+ls -lh /tmp/exile-job-release/runtime /tmp/exile-job-release/ej_20261221_v0.1.0
 ```
 
 **看到什么算成功**：
 - `runtime/` 下能看到 `python-3.12.13-linux-x86_64-glibc217.tar.gz` 和 `uv-0.11.16-x86_64-unknown-linux-musl.tar.gz`。
-- `ej_20261218_v0.1.0/` 下能看到 `exile-job-app-v0.1.0.tar.gz` 和 `exile-job-wheels-centos7-x86_64-cp312.tar.gz`。
+- `ej_20261221_v0.1.0/` 下能看到 `exile-job-app-v0.1.0.tar.gz` 和 `exile-job-wheels-linux-x86_64-cp312.tar.gz`。
 
 ---
 
@@ -75,9 +81,9 @@ ls -lh /tmp/exile-job-release/runtime /tmp/exile-job-release/ej_20261218_v0.1.0
 timedatectl | grep "Time zone"
 # sudo timedatectl set-timezone Asia/Shanghai
 
-# 2) 确认 MySQL/MariaDB、Redis、Nginx 都在运行
-systemctl status mysqld --no-pager || systemctl status mariadb --no-pager
-systemctl status redis --no-pager || true
+# 2) 确认 MySQL/MariaDB、Redis、Nginx 都在运行（兼容 Debian 12 与 CentOS 7.9 服务名）
+systemctl status mariadb --no-pager || systemctl status mysql --no-pager || systemctl status mysqld --no-pager
+systemctl status redis-server --no-pager || systemctl status redis --no-pager || true
 nginx -v
 ```
 
@@ -101,12 +107,12 @@ FLUSH PRIVILEGES;
 
 ### 第 3 步：解压代码、在宿主机装好 Python 3.12 + `uv`，并离线装完 47 个库
 
-**这一步在干嘛**：把代码放到 `/opt/exile-job`（如果你偏好 `/srv/exile-job`，后续步骤同步替换目录即可），把免编译的 Python 3.12 和 `uv` 装到宿主机全局（不覆盖 CentOS 7 自带的 Python 2.7，后面 `zwy-task` 也直接复用这套），再建好专属虚拟环境 `.venv` 并把 47 个离线依赖库一次性装完。
+**这一步在干嘛**：把代码放到 `/opt/exile-job`（或 `/srv/exile-job`），把免编译的 Python 3.12 和 `uv` 装到宿主机全局（不覆盖系统自带 Python，后面 `zwy-task` 也直接复用这套），再建好专属虚拟环境 `.venv` 并把 47 个离线依赖库一次性装完。
 
 ```bash
 # 1) 解压工程代码（内含后端源码 + 已编译的前端 web/dist + deploy 配置）
 sudo mkdir -p /opt/exile-job
-sudo tar -xzf /tmp/exile-job-release/ej_20261218_v0.1.0/exile-job-app-v0.1.0.tar.gz -C /opt/exile-job
+sudo tar -xzf /tmp/exile-job-release/ej_20261221_v0.1.0/exile-job-app-v0.1.0.tar.gz -C /opt/exile-job
 
 # 2) 解压免编译 Python 3.12 到宿主机公共目录 /opt/python3.12，并链接到 /usr/local/bin
 sudo mkdir -p /opt/python3.12
@@ -124,15 +130,18 @@ cd /opt/exile-job
 sudo python3.12 -m venv .venv
 
 # 5) 解压 47 个离线依赖库并离线安装（--no-index 表示严禁联网）
-tar -xzf /tmp/exile-job-release/ej_20261218_v0.1.0/exile-job-wheels-centos7-x86_64-cp312.tar.gz \
-  -C /tmp/exile-job-release/ej_20261218_v0.1.0/
+tar -xzf /tmp/exile-job-release/ej_20261221_v0.1.0/exile-job-wheels-linux-x86_64-cp312.tar.gz \
+  -C /tmp/exile-job-release/ej_20261221_v0.1.0/
 
 sudo .venv/bin/pip install --no-index \
-  --find-links=/tmp/exile-job-release/ej_20261218_v0.1.0/exile-job-wheels/wheels \
+  --find-links=/tmp/exile-job-release/ej_20261221_v0.1.0/exile-job-wheels/wheels \
   -r deploy/requirements-prod.txt
 ```
 
-> **安全提示（CentOS 7 必看）**：**严禁**把 `/usr/bin/python` 软链改指向 Python 3.12（CentOS 7 的 `yum`、`firewall-cmd` 等系统工具底层强依赖系统自带 Python 2.7），只建立 `/usr/local/bin/python3.12` 最安全；项目依赖也保持装在各自 `.venv` 中，避免多项目包版本冲突。
+> **系统 Python 安全提示**：
+> - **Debian 12**：**严禁**覆盖 `/usr/bin/python3`（系统自带 Python 3.11 绑定了 `apt` 等工具且受 PEP 668 保护）。
+> - **CentOS 7.9**：**严禁**覆盖 `/usr/bin/python`（系统自带 Python 2.7 绑定了 `yum`、`firewall-cmd`）。
+> - 只建立 `/usr/local/bin/python3.12` 并让每个项目使用各自 `.venv` 是两类系统都最稳妥的做法。
 
 #### 检查 Python 环境是否装好
 
@@ -249,41 +258,49 @@ sudo FAST_API_ENV=production .venv/bin/python scripts/init_admin.py \
 
 ---
 
-### 第 6 步：配好 Nginx 网页入口 + SELinux/防火墙放行 + 启动后台服务
+### 第 6 步：配好 Nginx 网页入口 + 防火墙/SELinux 放行 + 启动后台服务
 
-**这一步在干嘛**：把现成的 Nginx 配置复制到 CentOS 7 的 `/etc/nginx/conf.d/`，处理 CentOS 7 特有的 SELinux 和防火墙放行，再用 `systemd` 启动常驻后台服务。
+**这一步在干嘛**：把现成的 Nginx 配置放到 `/etc/nginx/conf.d/`（Debian 12 与 CentOS 7.9 都会自动加载该目录），按发行版做好端口/SELinux 放行，再用 `systemd` 启动常驻后台服务。
 
-#### 6.1 启用 Nginx 配置（CentOS 7 使用 `/etc/nginx/conf.d/`）
-
-> **注意**：CentOS 7 的 Nginx **没有** `sites-available/sites-enabled`，直接放进 `/etc/nginx/conf.d/` 就会生效。另外请确认 `exile-job.conf` 里的 `root` 路径（`/opt/exile-job/web/dist` 或 `/srv/exile-job/web/dist`）与你的实际部署路径一致。
+#### 6.1 启用 Nginx 配置（Debian 12 / CentOS 7.9 通用）
 
 ```bash
 # 1) 复制配置到 /etc/nginx/conf.d/
 sudo cp /opt/exile-job/deploy/nginx/exile-job.conf /etc/nginx/conf.d/exile-job.conf
 
-# 2) 按实际需要调整 server_name / root / 端口（若 /etc/nginx/nginx.conf 自带 80 默认 server 块冲突，可改用 listen 8080; 或注释掉 nginx.conf 里默认 server）
+# 2) 按实际需要调整 server_name / root（如 /srv/exile-job/web/dist 或 /opt/exile-job/web/dist）与端口
 sudo vim /etc/nginx/conf.d/exile-job.conf
 
-# 3) 检查语法并重载 Nginx
+# 3) Debian 12 提示：如果使用 80 端口且与默认欢迎页冲突，移除 default 软链
+# sudo rm -f /etc/nginx/sites-enabled/default
+
+# 4) 检查语法并启动/重载 Nginx
 sudo nginx -t
 sudo systemctl enable --now nginx
 sudo systemctl reload nginx
 ```
 
-#### 6.2 检查 SELinux 与防火墙（CentOS 7 必查）
+#### 6.2 防火墙与 SELinux 放行（按实际系统二选一）
 
-```bash
-# 1) 查看 SELinux 状态；如果输出 Enforcing，执行下面两行放行 Nginx 反代与静态目录读取
-getenforce
-# sudo setsebool -P httpd_can_network_connect 1
-# sudo chcon -Rt httpd_sys_content_t /opt/exile-job/web/dist   # 如部署在 /srv/exile-job 请改为对应路径
+- **Debian 12**：默认未开启 SELinux；若启用了 `ufw`，放行端口即可：
+  ```bash
+  sudo ufw status 2>/dev/null || true
+  # 如处于 active 状态：
+  # sudo ufw allow 80/tcp   # 若改用 8080 端口则写 8080/tcp
+  ```
+- **CentOS 7.9**：检查 SELinux 与 `firewalld`：
+  ```bash
+  # 1) 若 getenforce 输出 Enforcing，放行 Nginx 反代与静态目录读取
+  getenforce
+  # sudo setsebool -P httpd_can_network_connect 1
+  # sudo chcon -Rt httpd_sys_content_t /opt/exile-job/web/dist   # 如部署在 /srv/exile-job 请改为对应路径
 
-# 2) 如果 firewalld 正在运行，放行 80 端口（改用 8080 时换成 --add-port=8080/tcp）
-systemctl is-active firewalld && {
-  sudo firewall-cmd --permanent --add-service=http
-  sudo firewall-cmd --reload
-}
-```
+  # 2) 若 firewalld 正在运行，放行 80 端口（改用 8080 时换成 --add-port=8080/tcp）
+  systemctl is-active firewalld && {
+    sudo firewall-cmd --permanent --add-service=http
+    sudo firewall-cmd --reload
+  }
+  ```
 
 #### 6.3 启动 `exile-job` 后台服务并设为开机自启
 
@@ -323,7 +340,7 @@ curl -sS http://127.0.0.1/api/v1/health; echo ""
 4. **强烈建议顺手建 1 个内置清理任务（防日志越积越多撑爆磁盘）**：
    - 新建任务 -> 执行器类型选 **`builtin`** -> 函数选 **`cleanup_history_task`** -> Cron 填 **`30 3 * * *`**（每天凌晨 3:30 自动清理过期历史记录与日志）。
 
-**到这里，`exile-job` 就已经全部部署并上线成功了！** 接下来直接按照 `zwy-task` 的 `DEPLOY_CENTOS7_OFFLINE.md` 把业务脚本放上来并配进网页即可。
+**到这里，`exile-job` 就已经全部部署并上线成功了！** 接下来直接按照 `zwy-task` 的 `DEPLOY_LINUX_OFFLINE.md` 把业务脚本放上来并配进网页即可。
 
 ---
 
@@ -358,14 +375,14 @@ sudo journalctl -u exile-job-api -f -n 100    # 实时滚动查看最近 100 行
 
 ### C. 以后新加了 Python 依赖库，怎么离线增量更新？
 
-1. 在开发机对比上次发布目录，自动生成增量依赖包（打包脚本会自动校验所有新增库满足 CentOS 7.9 `glibc<=2.17` 与 `GLIBCXX<=3.4.19`）：
+1. 在开发机对比上次发布目录，自动生成增量依赖包（默认 `--target linux` 自动校验所有新增库兼容 Debian 12 与 CentOS 7.9）：
    ```bash
    npm --prefix web run build
-   uv run python deploy/build_offline_bundle.py --skip-python --since release/ej_20261218_v0.1.0 --tag ej_20261230_v0.2.0
+   uv run python deploy/build_offline_bundle.py --skip-python --since release/ej_20261221_v0.1.0 --tag ej_20261230_v0.2.0
    ```
-2. 把新代码包和 `exile-job-wheels-delta-centos7-x86_64-cp312.tar.gz` 传到服务器：
+2. 把新代码包和 `exile-job-wheels-delta-linux-x86_64-cp312.tar.gz` 传到服务器：
    ```bash
-   tar -xzf /tmp/exile-job-release/ej_20261230_v0.2.0/exile-job-wheels-delta-centos7-x86_64-cp312.tar.gz \
+   tar -xzf /tmp/exile-job-release/ej_20261230_v0.2.0/exile-job-wheels-delta-linux-x86_64-cp312.tar.gz \
      -C /tmp/exile-job-release/ej_20261230_v0.2.0/
    cd /opt/exile-job
    sudo .venv/bin/pip install --no-index \
@@ -386,21 +403,22 @@ sudo journalctl -u exile-job-api -f -n 100    # 实时滚动查看最近 100 行
    sudo systemctl enable --now exile-job-scheduler
    ```
 
-### E. 可选校验与 CentOS 7.9 常见踩坑一句话排查
+### E. 可选校验与 Debian 12 / CentOS 7.9 常见踩坑一句话排查
 
 - **可选：拷贝后校验文件有没有传坏**：
   ```bash
   (cd /tmp/exile-job-release/runtime && sha256sum -c SHA256SUMS.txt)
-  (cd /tmp/exile-job-release/ej_20261218_v0.1.0 && sha256sum -c SHA256SUMS.txt)
+  (cd /tmp/exile-job-release/ej_20261221_v0.1.0 && sha256sum -c SHA256SUMS.txt)
   ```
 
 | 现象 / 报错 | 原因 | 解决方法 |
 | --- | --- | --- |
-| 浏览器访问 `/api/` 返回 `502 Bad Gateway`，但本机 `curl 127.0.0.1:7701` 正常 | CentOS 7 开启了 SELinux 拦截 Nginx 反代连接 | 执行 `sudo setsebool -P httpd_can_network_connect 1` |
-| 浏览器访问网页返回 `403 Forbidden` | SELinux 拦截 Nginx 读取静态文件目录或目录权限不足 | 执行 `sudo chcon -Rt httpd_sys_content_t /opt/exile-job/web/dist` 并确认上层目录有 `+x` 权限 |
-| 本机 `curl 127.0.0.1` 正常，外网浏览器打不开 | CentOS 7 `firewalld` 未放行端口 | `sudo firewall-cmd --permanent --add-service=http && sudo firewall-cmd --reload`（自定义端口用 `--add-port=8080/tcp`） |
+| Debian 12 访问 80 端口显示 Nginx 默认欢迎页 | `/etc/nginx/sites-enabled/default` 抢占了 80 端口 | 执行 `sudo rm -f /etc/nginx/sites-enabled/default && sudo systemctl reload nginx` |
+| CentOS 7 访问 `/api/` 返回 `502 Bad Gateway`，但本机 `curl 127.0.0.1:7701` 正常 | CentOS 7 开启了 SELinux 拦截 Nginx 反代连接 | 执行 `sudo setsebool -P httpd_can_network_connect 1` |
+| 访问网页返回 `403 Forbidden` | Nginx 进程用户无权读取静态目录，或 CentOS 7 SELinux 拦截 | 检查目录上层 `+x` 权限；CentOS 7 额外执行 `sudo chcon -Rt httpd_sys_content_t <你的web/dist路径>` |
+| 本机 `curl 127.0.0.1` 正常，外部浏览器打不开 | 防火墙未放行端口 | Debian 12：`sudo ufw allow 80/tcp`；CentOS 7：`sudo firewall-cmd --permanent --add-service=http && sudo firewall-cmd --reload` |
 | 登录成功后一刷新页面就退回登录页 | 用 `http://IP` 访问但 `.env.production` 把 `AUTH_REFRESH_COOKIE_SECURE` 设成了 `True` | 改为 `AUTH_REFRESH_COOKIE_SECURE=False` 并重启服务（只有启用 HTTPS 才改 `True`） |
 | 跑 HTTP 类型任务调内网 IP 报错被拦截 | SSRF 防护默认拦截私网 IP | `.env.production` 中确认 `EXECUTOR_HTTP_ALLOW_PRIVATE_NETWORK=True` 并重启 |
 | 执行 `alembic` 或 `init_admin.py` 建到了本地 SQLite 没进 MySQL | 命令前面忘了加 `FAST_API_ENV=production` | 务必写成 `sudo FAST_API_ENV=production .venv/bin/alembic upgrade head` |
 | 实时日志抽屉卡到任务结束才一次性刷出 | Nginx 没用工程自带的 `deploy/nginx/exile-job.conf` 或漏了 `proxy_buffering off` | 确认 `/api/v1/runs/.+/logs/stream` 段已关闭缓冲，且业务命令带了 `python -u` |
-| 为什么锁定 `greenlet==3.2.5` 且剔除 `asyncpg` | CentOS 7.9 为 `glibc 2.17` + GCC 4.8.5 (`GLIBCXX_3.4.19`)，`greenlet>=3.3` 需 `glibc>=2.24` / `GLIBCXX_3.4.21`，`asyncpg` 需 `glibc>=2.28` | `pyproject.toml` 已锁定 `greenlet<3.3.0`，打包脚本已自动剔除 `asyncpg` 并做全量 ELF ABI 校验 |
+| 为什么锁定 `greenlet==3.2.5` 且剔除 `asyncpg` | 为让一套离线包同时兼容 Debian 12 (`glibc 2.36`) 与 CentOS 7.9 (`glibc 2.17`)，`greenlet==3.2.5` 提供通用 `manylinux2014`；生产用 MySQL (`asyncmy`) 无需 `asyncpg` | 打包脚本默认 `--target linux` 自动校验全量 ELF ABI；如需仅针对 Debian 12 放宽基线可传 `--target debian12` |

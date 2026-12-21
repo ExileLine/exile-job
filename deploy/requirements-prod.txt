@@ -1,4 +1,4 @@
-# exile-job 生产环境离线依赖清单（CentOS 7.9 x86_64 / glibc 2.17 / manylinux2014 / CPython 3.12）
+# exile-job 生产环境离线依赖清单（Debian 12 bookworm (x86_64, glibc 2.36 / GCC 12.2) / CPython 3.12）
 # 由 deploy/build_offline_bundle.py 基于 uv.lock 自动生成（已排除 asyncpg 与 Windows/开发依赖）
 
 aiosqlite==0.22.1

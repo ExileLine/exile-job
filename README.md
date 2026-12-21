@@ -22,8 +22,8 @@ exile-job/
 ├── migrations/         # Alembic 数据库迁移（ej_* 表前缀，兼容 MySQL 与 SQLite）
 ├── scripts/            # 运维与开发脚本（init_admin.py / dev.sh）
 ├── examples/           # 本地命令执行器示例脚本（demo_metric_job.py）
-├── deploy/             # CentOS 7.9 离线打包脚本、生产依赖清单、Nginx 与 systemd 配置
-├── DEPLOY_CENTOS7_OFFLINE.md   # CentOS 7.9 内网首次部署与增量升级保姆级手册
+├── deploy/             # Linux x86_64（Debian 12 / CentOS 7.9）离线打包脚本、生产依赖清单、Nginx 与 systemd 配置
+├── DEPLOY_LINUX_OFFLINE.md     # Linux x86_64 内网首次部署与增量升级保姆级手册（通用适配 Debian 12 / CentOS 7.9）
 ├── tests/              # pytest 自动化测试套件
 └── web/                # React + Vite + Ant Design 5 前端工程
 ```
@@ -75,23 +75,26 @@ npm --prefix web run build
 npm --prefix web run verify:core
 ```
 
-## CentOS 7.9 内网离线打包与部署
+## Linux x86_64 内网离线打包与部署（通用适配 Debian 12 / CentOS 7.9）
 
-完整离线交付、首次 7 步部署及增量升级步骤请查看 [DEPLOY_CENTOS7_OFFLINE.md](DEPLOY_CENTOS7_OFFLINE.md)。
+完整离线交付、首次 7 步部署及增量升级步骤请查看 [DEPLOY_LINUX_OFFLINE.md](DEPLOY_LINUX_OFFLINE.md)。一套默认 `linux` 通用包可同时部署到 Debian 12 与 CentOS 7.9。
 
 ```bash
 # 0) 每次改动过前端页面时，先重新构建前端静态产物 web/dist
 npm --prefix web run build
 
-# 1) 首次全量打包（生成 release/runtime/ 与 release/ej_YYYYMMDD_v0.1.0/）
+# 1) 首次全量打包（默认 --target linux 通用包，生成 release/runtime/ 与 release/ej_YYYYMMDD_v0.1.0/）
 uv run python deploy/build_offline_bundle.py
 
 # 2) 跳过 runtime（服务器已装过 Python 3.12 + uv 时使用）
 uv run python deploy/build_offline_bundle.py --skip-python
 
-# 3) 后续纯代码更新（1 秒完成，只打干净代码与前端 dist 包）
+# 3) 可选：仅针对特定发行版打包（debian12 / centos7）
+uv run python deploy/build_offline_bundle.py --skip-python --target debian12
+
+# 4) 后续纯代码更新（1 秒完成，只打干净代码与前端 dist 包）
 uv run python deploy/build_offline_bundle.py --app-only --tag ej_20261225_v0.1.1
 
-# 4) 后续新增/升级依赖时，对比历史目录生成增量库包
-uv run python deploy/build_offline_bundle.py --skip-python --since release/ej_20261218_v0.1.0 --tag ej_20261230_v0.2.0
+# 5) 后续新增/升级依赖时，对比历史目录生成增量库包
+uv run python deploy/build_offline_bundle.py --skip-python --since release/ej_20261221_v0.1.0 --tag ej_20261230_v0.2.0
 ```

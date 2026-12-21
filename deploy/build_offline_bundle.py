@@ -3,7 +3,7 @@
 # @Author  : yangyuexiong
 # @File    : build_offline_bundle.py
 
-"""构建 CentOS 7.9 (x86_64, glibc 2.17 / manylinux2014) 按日期分目录的内网离线部署包与增量依赖包。"""
+"""构建 Linux x86_64（通用适配 Debian 12 / CentOS 7.9）按日期分目录的内网离线部署包与增量依赖包。"""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import tomllib
 import urllib.error
 import urllib.request
 import zipfile
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -32,14 +33,14 @@ LOCK_FILE = ROOT_DIR / "uv.lock"
 PYPROJECT_FILE = ROOT_DIR / "pyproject.toml"
 REQUIREMENTS_OUT = DEPLOY_DIR / "requirements-prod.txt"
 
-# Astral 预编译独立 CPython 3.12.13（基于 glibc 2.17 构建，直接兼容 CentOS 7.9 glibc 2.17）
+# Astral 预编译独立 CPython 3.12.13（基于 glibc 2.17 构建，原生兼容 Debian 12 / CentOS 7.9 等全部 x86_64 Linux）
 STANDALONE_PYTHON_FILENAME = "python-3.12.13-linux-x86_64-glibc217.tar.gz"
 STANDALONE_PYTHON_URL = (
     "https://releases.astral.sh/github/python-build-standalone/releases/download/20260510/"
     "cpython-3.12.13%2B20260510-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
 )
 
-# Astral 静态链接 Linux x86_64 uv 二进制包（musl 静态编译，零 glibc 依赖，兼容 CentOS 7.9）
+# Astral 静态链接 Linux x86_64 uv 二进制包（musl 静态编译，零 glibc 依赖，通用兼容 Debian 12 / CentOS 7.9）
 UV_VERSION = "0.11.16"
 STANDALONE_UV_FILENAME = f"uv-{UV_VERSION}-x86_64-unknown-linux-musl.tar.gz"
 STANDALONE_UV_URLS = [
@@ -66,20 +67,50 @@ EXCLUDED_PACKAGES = {
     "win32-setctime",
 }
 
-# CentOS 7.9 (glibc 2.17 / manylinux2014) 可直接运行的 wheel 平台标签白名单
-CENTOS7_OK_TAGS = (
-    "manylinux1_x86_64",
-    "manylinux2010_x86_64",
-    "manylinux2014_x86_64",
-    "manylinux_2_5_x86_64",
-    "manylinux_2_12_x86_64",
-    "manylinux_2_17_x86_64",
-)
+@dataclass(frozen=True)
+class TargetProfile:
+    """目标 Linux 发行版的 wheel 标签与 ELF ABI 校验基线。"""
 
-# CentOS 7.9 原生 glibc 2.17 + GCC 4.8.5 (libstdc++.so.6) ABI 符号版本上限
-MAX_CENTOS7_GLIBC = (2, 17)
-MAX_CENTOS7_GLIBCXX = (3, 4, 19)
-MAX_CENTOS7_CXXABI = (1, 3, 7)
+    name: str
+    archive_tag: str
+    label: str
+    max_glibc: tuple[int, int]
+    max_glibcxx: tuple[int, int, int]
+    max_cxxabi: tuple[int, int, int]
+
+
+TARGET_PROFILES: dict[str, TargetProfile] = {
+    "linux": TargetProfile(
+        name="linux",
+        archive_tag="linux",
+        label="Linux x86_64 通用 (Debian 12 / CentOS 7.9, glibc>=2.17 / manylinux2014)",
+        max_glibc=(2, 17),
+        max_glibcxx=(3, 4, 19),
+        max_cxxabi=(1, 3, 7),
+    ),
+    "centos7": TargetProfile(
+        name="centos7",
+        archive_tag="centos7",
+        label="CentOS 7.9 (x86_64, glibc 2.17 / manylinux2014)",
+        max_glibc=(2, 17),
+        max_glibcxx=(3, 4, 19),
+        max_cxxabi=(1, 3, 7),
+    ),
+    "debian12": TargetProfile(
+        name="debian12",
+        archive_tag="debian12",
+        label="Debian 12 bookworm (x86_64, glibc 2.36 / GCC 12.2)",
+        max_glibc=(2, 36),
+        max_glibcxx=(3, 4, 30),
+        max_cxxabi=(1, 3, 13),
+    ),
+}
+
+LEGACY_MANYLINUX_GLIBC: dict[str, tuple[int, int]] = {
+    "manylinux1_x86_64": (2, 5),
+    "manylinux2010_x86_64": (2, 12),
+    "manylinux2014_x86_64": (2, 17),
+}
 
 # 国内网络环境下 files.pythonhosted.org 连接重置时的自动镜像回退（仍强制校验 uv.lock SHA-256）
 PYPI_FILES_PREFIX = "https://files.pythonhosted.org/packages/"
@@ -101,7 +132,7 @@ APP_ARCHIVE_ITEMS = [
     ".env.staging",
     ".env.development",
     "README.md",
-    "DEPLOY_CENTOS7_OFFLINE.md",
+    "DEPLOY_LINUX_OFFLINE.md",
     "LICENSE",
 ]
 
@@ -129,8 +160,21 @@ def read_project_version() -> str:
     return str(data.get("project", {}).get("version", "0.1.0"))
 
 
-def select_centos7_wheel(pkg: dict) -> dict:
-    """从 uv.lock 的包条目中挑选适配 CentOS 7.9 (glibc<=2.17 / manylinux2014) x86_64 + CPython 3.12 的 wheel。"""
+def _plat_tag_compatible(plat_tag: str, max_glibc: tuple[int, int]) -> bool:
+    """判断 wheel 的多平台标签（点分隔）中是否存在兼容目标 glibc 上限的 x86_64 Linux 标签。"""
+    for token in plat_tag.split("."):
+        if token in LEGACY_MANYLINUX_GLIBC:
+            if LEGACY_MANYLINUX_GLIBC[token] <= max_glibc:
+                return True
+            continue
+        match = re.fullmatch(r"manylinux_(\d+)_(\d+)_x86_64", token)
+        if match and (int(match.group(1)), int(match.group(2))) <= max_glibc:
+            return True
+    return False
+
+
+def select_linux_wheel(pkg: dict, profile: TargetProfile) -> dict:
+    """从 uv.lock 的包条目中挑选适配目标 Linux x86_64 + CPython 3.12 的预编译 wheel。"""
     name = pkg["name"]
     version = pkg["version"]
     candidates: list[tuple[int, dict]] = []
@@ -159,12 +203,13 @@ def select_centos7_wheel(pkg: dict) -> dict:
         if "x86_64" not in plat_tag or "linux" not in plat_tag or "musllinux" in plat_tag:
             continue
 
-        if any(tag in plat_tag for tag in CENTOS7_OK_TAGS):
+        if _plat_tag_compatible(plat_tag, profile.max_glibc):
             priority = 1 if "cp312" in py_tag else 2
             candidates.append((priority, wheel))
 
     if not candidates:
-        raise RuntimeError(f"包 {name}=={version} 缺少兼容 CentOS 7.9 (glibc<=2.17 / manylinux2014, x86_64, cp312) 的预编译 wheel")
+        glibc_str = ".".join(str(p) for p in profile.max_glibc)
+        raise RuntimeError(f"包 {name}=={version} 缺少兼容 {profile.label} (glibc<={glibc_str}, x86_64, cp312) 的预编译 wheel")
 
     candidates.sort(key=lambda item: item[0])
     return candidates[0][1]
@@ -320,13 +365,13 @@ def _parse_abi_version(symbol: str) -> tuple[int, ...]:
     return tuple(int(part) for part in symbol.split("_", 1)[1].split("."))
 
 
-def verify_wheels_centos7_abi(wheel_dir: Path) -> None:
-    """扫描全部 wheel 内嵌 .so，确保 GLIBC/GLIBCXX/CXXABI 符号严格兼容 CentOS 7.9 (glibc 2.17 / GCC 4.8.5)。"""
+def verify_wheels_abi(wheel_dir: Path, profile: TargetProfile) -> None:
+    """扫描全部 wheel 内嵌 .so，确保 GLIBC/GLIBCXX/CXXABI 符号严格兼容目标发行版 ABI 上限。"""
     violations: list[str] = []
     checks = (
-        (rb"GLIBC_[0-9]+(?:\.[0-9]+)+", MAX_CENTOS7_GLIBC),
-        (rb"GLIBCXX_[0-9]+(?:\.[0-9]+)+", MAX_CENTOS7_GLIBCXX),
-        (rb"CXXABI_[0-9]+(?:\.[0-9]+)+", MAX_CENTOS7_CXXABI),
+        (rb"GLIBC_[0-9]+(?:\.[0-9]+)+", profile.max_glibc),
+        (rb"GLIBCXX_[0-9]+(?:\.[0-9]+)+", profile.max_glibcxx),
+        (rb"CXXABI_[0-9]+(?:\.[0-9]+)+", profile.max_cxxabi),
     )
     for whl in sorted(wheel_dir.glob("*.whl")):
         with zipfile.ZipFile(whl) as zf:
@@ -339,9 +384,9 @@ def verify_wheels_centos7_abi(wheel_dir: Path) -> None:
                         sym = match.decode("ascii")
                         if _parse_abi_version(sym) > max_ver:
                             limit_str = ".".join(str(p) for p in max_ver)
-                            violations.append(f"{whl.name} ({member}) 需要 {sym}，超出 CentOS 7.9 上限 {limit_str}")
+                            violations.append(f"{whl.name} ({member}) 需要 {sym}，超出 {profile.name} 上限 {limit_str}")
     if violations:
-        raise RuntimeError("检测到不兼容 CentOS 7.9 (glibc 2.17 / GCC 4.8.5) 的二进制依赖:\n" + "\n".join(violations))
+        raise RuntimeError(f"检测到不兼容 {profile.label} 的二进制依赖:\n" + "\n".join(violations))
 
 
 def parse_requirements_map(text: str) -> dict[str, str]:
@@ -448,12 +493,18 @@ def ensure_runtime_bundles() -> None:
 
 def parse_args() -> argparse.Namespace:
     """解析离线打包命令行参数。"""
-    parser = argparse.ArgumentParser(description="构建 exile-job CentOS 7.9 (x86_64 / glibc 2.17) 按日期分目录的离线部署包")
-    parser.add_argument("--tag", default="", help="本次发布目录名（默认 ej_YYYYMMDD_v<version>，如 ej_20261218_v0.1.0）")
+    parser = argparse.ArgumentParser(description="构建 exile-job Linux x86_64（通用适配 Debian 12 / CentOS 7.9）按日期分目录的离线部署包")
+    parser.add_argument(
+        "--target",
+        choices=tuple(TARGET_PROFILES),
+        default="linux",
+        help="目标 Linux 发行版（默认 linux 通用包，一次打包同时兼容 Debian 12 与 CentOS 7.9；也可选 debian12 或 centos7）",
+    )
+    parser.add_argument("--tag", default="", help="本次发布目录名（默认 ej_YYYYMMDD_v<version>，如 ej_20261221_v0.1.0）")
     parser.add_argument("--app-only", action="store_true", help="仅打包干净工程代码与前端 dist（纯代码迭代时 1 秒完成）")
     parser.add_argument("--runtime-only", action="store_true", help="仅下载/更新 release/runtime/ 中的 Python 3.12 与 uv 离线包")
     parser.add_argument("--skip-python", action="store_true", help="跳过下载/更新 release/runtime/ 公共基础运行时")
-    parser.add_argument("--since", default="", help="对比指定历史发布目录（如 release/ej_20261218_v0.1.0），额外生成增量依赖包")
+    parser.add_argument("--since", default="", help="对比指定历史发布目录（如 release/ej_20261221_v0.1.0），额外生成增量依赖包")
     return parser.parse_args()
 
 
@@ -468,11 +519,12 @@ def main() -> None:
     if not web_dist.exists():
         raise RuntimeError("未找到 web/dist/index.html，请先执行 npm --prefix web run build")
 
+    profile = TARGET_PROFILES[args.target]
     version = read_project_version()
     tag = args.tag.strip() or f"ej_{date.today():%Y%m%d}_v{version}"
     out_dir = RELEASE_DIR / tag
     out_dir.mkdir(parents=True, exist_ok=True)
-    print(f">>> 本次发布目录: {out_dir.relative_to(ROOT_DIR)}")
+    print(f">>> 本次发布目录: {out_dir.relative_to(ROOT_DIR)} | 目标基线: {profile.label}")
 
     # 1. 下载并打包离线 wheel（非 --app-only 模式）
     if not args.app_only:
@@ -484,13 +536,13 @@ def main() -> None:
             name = pkg["name"]
             if name in EXCLUDED_PACKAGES:
                 continue
-            wheel = select_centos7_wheel(pkg)
+            wheel = select_linux_wheel(pkg, profile)
             selected.append((name, pkg["version"], wheel))
 
         selected.sort(key=lambda item: item[0].lower())
 
         req_lines = [
-            "# exile-job 生产环境离线依赖清单（CentOS 7.9 x86_64 / glibc 2.17 / manylinux2014 / CPython 3.12）",
+            f"# exile-job 生产环境离线依赖清单（{profile.label} / CPython 3.12）",
             "# 由 deploy/build_offline_bundle.py 基于 uv.lock 自动生成（已排除 asyncpg 与 Windows/开发依赖）",
             "",
             *[f"{name}=={ver}" for name, ver, _ in selected],
@@ -509,7 +561,7 @@ def main() -> None:
             prev_reqs = load_previous_requirements(since_path)
             print(f"      已加载历史依赖基线: {since_path}（{len(prev_reqs)} 个包）")
 
-        wheels_archive = out_dir / "exile-job-wheels-centos7-x86_64-cp312.tar.gz"
+        wheels_archive = out_dir / f"exile-job-wheels-{profile.archive_tag}-x86_64-cp312.tar.gz"
         with tempfile.TemporaryDirectory(prefix="exile-job-wheels-") as tmp_str:
             tmp_dir = Path(tmp_str)
             bundle_root = tmp_dir / "exile-job-wheels"
@@ -544,7 +596,7 @@ def main() -> None:
                 print(f"  - [{idx:02d}/{len(selected):02d}] {name}=={ver} -> {filename}{src_tag}", flush=True)
 
             verify_wheelhouse_closure(wheels_dir, included_names)
-            verify_wheels_centos7_abi(wheels_dir)
+            verify_wheels_abi(wheels_dir, profile)
             shutil.copy2(REQUIREMENTS_OUT, bundle_root / "requirements-prod.txt")
             (bundle_root / "WHEEL_SHA256SUMS.txt").write_text("\n".join(wheel_sums) + "\n", encoding="utf-8")
             run_tar_gz(wheels_archive, tmp_dir, ["exile-job-wheels"])
@@ -571,7 +623,7 @@ def main() -> None:
                         delta_sums.append(f"{sha}  wheels/{src_whl.name}")
                     (delta_root / "requirements-delta.txt").write_text("\n".join(delta_req_lines) + "\n", encoding="utf-8")
                     (delta_root / "WHEEL_DELTA_SHA256SUMS.txt").write_text("\n".join(delta_sums) + "\n", encoding="utf-8")
-                    delta_archive = out_dir / "exile-job-wheels-delta-centos7-x86_64-cp312.tar.gz"
+                    delta_archive = out_dir / f"exile-job-wheels-delta-{profile.archive_tag}-x86_64-cp312.tar.gz"
                     run_tar_gz(delta_archive, tmp_dir, ["exile-job-wheels-delta"])
                     print(
                         f"      已打包增量依赖包: {delta_archive.relative_to(ROOT_DIR)} "

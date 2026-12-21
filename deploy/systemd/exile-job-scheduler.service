@@ -7,18 +7,18 @@
 
 [Unit]
 Description=exile-job Standalone Scheduler Worker
-After=network-online.target mysqld.service mariadb.service redis.service
+After=network-online.target mysqld.service mysql.service mariadb.service redis.service redis-server.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
 Group=root
-WorkingDirectory=/opt/exile-job
+WorkingDirectory=/srv/exile-job
 Environment="FAST_API_ENV=production"
 Environment="PYTHONUNBUFFERED=1"
 Environment="TZ=Asia/Shanghai"
-ExecStart=/opt/exile-job/.venv/bin/python -m app.scheduler_worker
+ExecStart=/srv/exile-job/.venv/bin/python -m app.scheduler_worker
 Restart=always
 RestartSec=5
 KillMode=mixed

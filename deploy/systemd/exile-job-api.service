@@ -12,19 +12,20 @@
 
 [Unit]
 Description=exile-job FastAPI Backend & Scheduler Service
-After=network-online.target mysqld.service mariadb.service redis.service
+After=network-online.target mysqld.service mysql.service mariadb.service redis.service redis-server.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-# 请根据实际运行业务脚本的 Linux 账号调整（如 root / ops / nginx）
+# 请根据实际运行业务脚本的 Linux 账号调整（如 root / ops / www-data / nginx）
 User=root
 Group=root
-WorkingDirectory=/opt/exile-job
+# 若实际部署在 /srv/exile-job，请同步调整下方 WorkingDirectory 与 ExecStart 路径
+WorkingDirectory=/srv/exile-job
 Environment="FAST_API_ENV=production"
 Environment="PYTHONUNBUFFERED=1"
 Environment="TZ=Asia/Shanghai"
-ExecStart=/opt/exile-job/.venv/bin/uvicorn app.main:app \
+ExecStart=/srv/exile-job/.venv/bin/uvicorn app.main:app \
     --host 127.0.0.1 \
     --port 7701 \
     --workers 1 \
